@@ -77,6 +77,7 @@ jobs:
             --target-os=android \
             --arch=aarch64 \
             --enable-cross-compile \
+            --enable-version3 \
             --cc="$CC" \
             --ar="$TC/bin/llvm-ar" \
             --ranlib="$TC/bin/llvm-ranlib" \
