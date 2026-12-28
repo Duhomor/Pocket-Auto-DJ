@@ -103,18 +103,25 @@ jobs:
           cp ffmpeg ../ffmpeg.bin
           chmod +x ../ffmpeg.bin
 
-      - name: Pre-install Android build-tools
+      - name: Pre-install Android cmdline-tools and stable build-tools
         run: |
-          SDK_ROOT=$HOME/.buildozer/android/platform/android-sdk
-          if [ -x "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" ]; then
-            SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
-          elif [ -x "$SDK_ROOT/tools/bin/sdkmanager" ]; then
-            SDKMANAGER="$SDK_ROOT/tools/bin/sdkmanager"
-          else
-            echo "sdkmanager not found"
-            exit 1
-          fi
-          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" "build-tools;34.0.0"
+          set -e
+          SDK_ROOT="$HOME/.buildozer/android/platform/android-sdk"
+          CMDLINE_DIR="$SDK_ROOT/cmdline-tools/latest"
+          mkdir -p "$CMDLINE_DIR"
+
+          # Скачиваем command line tools (актуальная версия на декабрь 2026)
+          wget -q https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip -O /tmp/cmdline-tools.zip
+          unzip -q /tmp/cmdline-tools.zip -d /tmp/cmdline-tools-tmp
+          mv /tmp/cmdline-tools-tmp/cmdline-tools/* "$CMDLINE_DIR/"
+          rm -rf /tmp/cmdline-tools-tmp /tmp/cmdline-tools.zip
+
+          SDKMANAGER="$CMDLINE_DIR/bin/sdkmanager"
+          chmod +x "$SDKMANAGER"
+
+          # Принимаем лицензии и ставим стабильные build-tools
+          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses > /dev/null || true
+          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" "build-tools;37.0.0"
 
       - name: Build APK with Buildozer
         run: |
