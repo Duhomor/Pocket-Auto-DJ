@@ -172,6 +172,7 @@
 
 <script type="module">
   const $ = (id) => document.getElementById(id);
+  const API_BASE = (location.protocol === 'file:') ? 'http://127.0.0.1:8000' : '';
 
   const searchInput = $('searchInput');
   const searchBtn = $('searchBtn');
@@ -448,11 +449,11 @@
   }
 
   function streamUrlFor(track) {
-    return `/stream/${encodeURIComponent(track.video_id)}`;
+    return `${API_BASE}/stream/${encodeURIComponent(track.video_id)}`;
   }
 
   function cacheAudioUrlFor(track) {
-    return `/cache-audio/${encodeURIComponent(track.video_id)}`;
+    return `${API_BASE}/cache-audio/${encodeURIComponent(track.video_id)}`;
   }
 
   function onBpmResolved(key, bpm) {
@@ -1029,7 +1030,7 @@
     updateQueueProgress();
 
     if (!ids.length) return;
-    fetch('/precache', {
+    fetch(API_BASE + '/precache', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ ids }),
@@ -1733,7 +1734,7 @@
           artist: 'Pocket Auto-DJ',
           album: 'Rutube',
           artwork: [
-            { src: location.origin + '/icon.svg', sizes: '512x512', type: 'image/svg+xml' }
+            { src: (API_BASE || location.origin) + '/icon.svg', sizes: '512x512', type: 'image/svg+xml' }
           ],
         });
       } else {
@@ -1925,7 +1926,7 @@
     searchActionButtons = [];
 
     try {
-      const res = await fetchWithTimeout('/search', {
+      const res = await fetchWithTimeout(API_BASE + '/search', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ query: q, limit: 8 }),
@@ -2066,7 +2067,7 @@
     polling = true;
     try {
       const res = await fetchWithTimeout(
-        '/progress?ids=' + encodeURIComponent([...ids].join(',')),
+        API_BASE + '/progress?ids=' + encodeURIComponent([...ids].join(',')),
         {},
         3000
       );
