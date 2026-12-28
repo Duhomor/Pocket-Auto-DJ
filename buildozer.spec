@@ -4,7 +4,7 @@ package.name = pocketdj
 package.domain = org.duhomor
 source.dir = .
 source.include_exts = py,html,css,js,svg,bin
-source.include_patterns = ffmpeg.bin
+source.exclude_dirs = cache, bin, .git, .github, __pycache__
 version = 1.0
 requirements = python3, yt-dlp, certifi, pyjnius
 orientation = portrait
@@ -12,8 +12,10 @@ fullscreen = 0
 
 android.api = 28
 android.minapi = 21
+android.ndk = 25b
 android.ndk_api = 21
 android.archs = arm64-v8a
+android.accept_sdk_license = True
 android.permissions = INTERNET, ACCESS_NETWORK_STATE, WAKE_LOCK, FOREGROUND_SERVICE, POST_NOTIFICATIONS
 android.allow_backup = True
 android.url = http://127.0.0.1:8000
@@ -23,4 +25,3 @@ p4a.bootstrap = webview
 [buildozer]
 log_level = 2
 warn_on_root = 0
-source.exclude_dirs = cache, bin, .git, .github, __pycache__
