@@ -68,6 +68,8 @@ jobs:
             --arch=aarch64 \
             --enable-cross-compile \
             --cc="$CC" \
+            --ar="$TC/bin/llvm-ar" \
+            --ranlib="$TC/bin/llvm-ranlib" \
             --sysroot="$TC/sysroot" \
             --cross-prefix="$TC/bin/aarch64-linux-android-" \
             --disable-ffplay --disable-ffprobe --disable-doc \
