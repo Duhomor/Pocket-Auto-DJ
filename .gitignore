@@ -1,0 +1,8 @@
+cache/
+bin/
+.buildozer/
+__pycache__/
+*.pyc
+*.apk
+*.part
+*.ytdl

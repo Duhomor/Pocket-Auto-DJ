@@ -1,0 +1,2125 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <title>Pocket Auto-DJ</title>
+  <style>
+    html, body {
+      margin: 0; padding: 0; width: 100%; max-width: 100%;
+      overflow-x: hidden; background: #0b0f14; color: #e8eef7;
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body { padding: 10px; }
+    .app { width: 100%; max-width: 920px; margin: 0 auto; display: flex; flex-direction: column; gap: 10px; }
+    h1 { font-size: 1.15rem; margin: 0; }
+    .card { background: #121821; border: 1px solid #1e2a38; border-radius: 14px; padding: 12px; width: 100%; }
+    .player-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    .current-title {
+      font-weight: 700; font-size: .98rem; overflow: hidden; text-overflow: ellipsis;
+      white-space: nowrap; flex: 1; min-width: 0;
+    }
+    .bpm-badge {
+      font-size: .76rem; background: #1e2a38; padding: 4px 8px; border-radius: 999px;
+      color: #b9c9da; white-space: nowrap; flex-shrink: 0;
+    }
+    .progress-row { display: flex; align-items: center; gap: 8px; margin-top: 8px; width: 100%; }
+    .time-label { font-size: .74rem; color: #8fa3b8; white-space: nowrap; font-variant-numeric: tabular-nums; }
+    input[type="range"] { accent-color: #3b82f6; }
+    .progress-row input[type="range"] { flex: 1; min-width: 0; width: auto; }
+    .prep-row {
+      display: none; align-items: center; gap: 6px; margin-top: 8px;
+      font-size: .72rem; color: #9fb3c8; width: 100%;
+    }
+    .prep-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .prep-bar { flex: 0 0 64px; height: 5px; background: #1e2a38; border-radius: 3px; overflow: hidden; }
+    .prep-fill { height: 100%; width: 0; background: #22c55e; transition: width .2s linear; }
+    .prep-percent { flex-shrink: 0; font-variant-numeric: tabular-nums; width: 32px; text-align: right; }
+    #cancelPrepBtn { flex-shrink: 0; }
+    .controls-row { display: flex; align-items: center; gap: 8px; margin-top: 10px; flex-wrap: wrap; }
+    .vol-wrap { display: flex; align-items: center; gap: 6px; flex: 1 1 130px; min-width: 100px; }
+    .vol-wrap input[type="range"] { flex: 1; min-width: 0; width: auto; }
+    button {
+      padding: 10px 12px; border-radius: 10px; border: 0; background: #3b82f6;
+      color: #fff; font-weight: 600; cursor: pointer; font-size: .88rem;
+      white-space: nowrap; flex-shrink: 0;
+    }
+    button:disabled { opacity: .35; cursor: not-allowed; }
+    button.ghost { background: #1e2a38; color: #c7d2e0; }
+    .icon-btn { min-width: 44px; padding: 10px 12px; font-size: 1.05rem; }
+    .icon-only { padding: 5px 8px; font-size: .82rem; line-height: 1; min-width: 28px; }
+    .search-row { display: flex; gap: 8px; width: 100%; align-items: center; }
+    .search-wrap { position: relative; flex: 1; min-width: 0; display: flex; }
+    input[type="text"], input[type="number"] {
+      padding: 10px; border-radius: 10px; border: 1px solid #2a3a4a;
+      background: #0e141c; color: #fff; min-width: 0; font-size: 1rem;
+    }
+    .search-wrap input[type="text"] { width: 100%; padding-right: 44px; }
+    #clearSearchBtn {
+      position: absolute; right: 6px; top: 50%; transform: translateY(-50%);
+      display: none; align-items: center; justify-content: center;
+      background: #1e2a38; color: #c7d2e0; padding: 4px 7px; font-size: .85rem;
+      border-radius: 8px; line-height: 1;
+    }
+    .settings-row {
+      display: flex; align-items: center; gap: 10px; margin-top: 10px;
+      font-size: .8rem; color: #9fb3c8; flex-wrap: wrap;
+    }
+    .settings-row label { display: flex; align-items: center; gap: 6px; }
+    input[type="number"] { width: 64px; padding: 7px 8px; }
+    .list {
+      margin-top: 8px; display: flex; flex-direction: column; gap: 6px;
+      max-height: 300px; overflow-y: auto; overflow-x: hidden; width: 100%;
+    }
+    .item {
+      display: flex; flex-direction: column; gap: 6px; padding: 8px;
+      border-radius: 10px; background: #0e141c; border: 1px solid #1c2733; width: 100%;
+    }
+    .item .title { font-size: .86rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; width: 100%; }
+    .item-actions { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+    .queue-item {
+      flex-direction: row; align-items: center; gap: 8px; flex-wrap: nowrap;
+    }
+    .history-item {
+      flex-direction: row; align-items: center; gap: 8px; flex-wrap: nowrap;
+      opacity: .72; cursor: pointer;
+    }
+    .history-item .title { color: #b9c9da; }
+    .current-item {
+      flex-direction: row; align-items: center; gap: 8px; flex-wrap: nowrap;
+      border-color: #3b82f6; background: #101b2b;
+    }
+    .current-item .title { font-weight: 700; color: #fff; }
+    .q-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; cursor: pointer; }
+    .q-meta { display: flex; align-items: center; gap: 6px; font-size: .68rem; color: #8fa3b8; min-width: 0; }
+    .q-status { flex-shrink: 0; white-space: nowrap; }
+    .mini-bar { flex: 1; height: 3px; background: #1e2a38; border-radius: 2px; overflow: hidden; min-width: 30px; }
+    .mini-fill { height: 100%; width: 0; background: #3b82f6; transition: width .2s linear; }
+    .q-play, .q-remove { flex-shrink: 0; }
+    .q-actions { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
+    .q-actions button { min-width: 26px; padding: 4px 5px; font-size: .75rem; }
+    .section-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-top: 12px; }
+    .status { font-size: .78rem; color: #8fa3b8; margin-top: 8px; white-space: pre-wrap; word-break: break-word; }
+    .engine-audio {
+      position: absolute; width: 1px; height: 1px; opacity: 0;
+      pointer-events: none; left: 0; bottom: 0;
+    }
+  </style>
+</head>
+<body>
+<div class="app">
+  <h1>🎧 Pocket Auto-DJ</h1>
+
+  <div class="card">
+    <div class="player-top">
+      <div class="current-title" id="currentTitle">Ничего не играет</div>
+      <span class="bpm-badge" id="bpmBadge">BPM: —</span>
+    </div>
+    <div class="progress-row">
+      <span class="time-label" id="timeCurrent">0:00</span>
+      <input id="progressBar" type="range" min="0" max="1000" step="1" value="0">
+      <span class="time-label" id="timeDuration">0:00</span>
+    </div>
+    <div class="prep-row" id="prepRow">
+      <span class="prep-label" id="prepLabel">Подготовка...</span>
+      <div class="prep-bar"><div class="prep-fill" id="prepFill"></div></div>
+      <span class="prep-percent" id="prepPercent">0%</span>
+      <button id="cancelPrepBtn" class="ghost icon-only" type="button" title="Отменить переход">✕</button>
+    </div>
+    <div class="controls-row">
+      <button id="prevBtn" class="icon-btn ghost" title="Предыдущий" type="button">⏮</button>
+      <button id="playPauseBtn" class="icon-btn" title="Play/Pause" type="button">▶</button>
+      <button id="nextBtn" class="icon-btn ghost" title="Следующий" type="button">⏭</button>
+      <div class="vol-wrap">
+        <span style="font-size:.8rem;color:#9fb3c8;">🔊</span>
+        <input id="volumeSlider" type="range" min="0" max="1" step="0.01" value="1">
+      </div>
+    </div>
+    <div class="settings-row">
+      <label for="leadSecInput">Автопереход за, сек:
+        <input id="leadSecInput" type="number" min="3" max="120" step="1" value="15">
+      </label>
+      <label for="fadeSecInput">Кроссфейд, сек:
+        <input id="fadeSecInput" type="number" min="2" max="20" step="1" value="6">
+      </label>
+    </div>
+    <div id="status" class="status"></div>
+  </div>
+
+  <div class="card">
+    <div class="search-row">
+      <div class="search-wrap">
+        <input id="searchInput" type="text" placeholder="Название трека..." enterkeyhint="search">
+        <button id="clearSearchBtn" class="ghost" type="button" title="Очистить">✕</button>
+      </div>
+      <button id="searchBtn" type="button">Найти</button>
+    </div>
+    <div id="searchResults" class="list"></div>
+  </div>
+
+  <div class="card">
+    <div class="section-head">
+      <b>Плейлист <span id="queueCount" style="font-weight:400;color:#8fa3b8;">(0/7)</span></b>
+      <button id="clearQueueBtn" class="ghost icon-only" type="button" title="Очистить следующие">✕</button>
+    </div>
+    <div id="queueList" class="list"></div>
+  </div>
+</div>
+
+<audio id="engineA" class="engine-audio" preload="auto" playsinline webkit-playsinline></audio>
+<audio id="engineB" class="engine-audio" preload="auto" playsinline webkit-playsinline></audio>
+
+<script type="module">
+  const $ = (id) => document.getElementById(id);
+
+  const searchInput = $('searchInput');
+  const searchBtn = $('searchBtn');
+  const clearSearchBtn = $('clearSearchBtn');
+  const searchResults = $('searchResults');
+  const queueList = $('queueList');
+  const queueCount = $('queueCount');
+  const clearQueueBtn = $('clearQueueBtn');
+  const statusEl = $('status');
+
+  const currentTitle = $('currentTitle');
+  const bpmBadge = $('bpmBadge');
+  const progressBar = $('progressBar');
+  const timeCurrent = $('timeCurrent');
+  const timeDuration = $('timeDuration');
+  const playPauseBtn = $('playPauseBtn');
+  const prevBtn = $('prevBtn');
+  const nextBtn = $('nextBtn');
+  const volumeSlider = $('volumeSlider');
+  const leadSecInput = $('leadSecInput');
+  const fadeSecInput = $('fadeSecInput');
+  const prepRow = $('prepRow');
+  const prepLabel = $('prepLabel');
+  const prepFill = $('prepFill');
+  const prepPercent = $('prepPercent');
+  const cancelPrepBtn = $('cancelPrepBtn');
+
+  const MAX_HISTORY = 3;
+  const MAX_UPNEXT = 7;
+  const MAX_BPM_DURATION = 900;
+  const BPM_PREFETCH_COUNT = 2;
+  const MAX_RATE_SHIFT = 0.07; // ±7%
+
+  let masterVolume = clamp01(parseFloat(volumeSlider.value) || 1);
+  let analyzeFn = null;
+  let decodeCtx = null;
+  const bpmCache = new Map();
+  const bpmPromises = new Map();
+  const trackAnalysis = new Map(); // id -> { bpm, cueStart, beatOffset }
+  const statuses = {};
+
+  let currentTrack = null;
+  const history = [];
+  const upNext = [];
+  let activeKey = 'A';
+  let busy = false;
+  let isCrossfading = false;
+  let crossfadeState = null;
+  let pendingTarget = null;
+  let seeking = false;
+  let userPaused = true;
+  let autoTriggeredForId = null;
+  let resumeAttempts = 0;
+  let bpmPrefetchRunning = false;
+  let searchActionButtons = [];
+
+  let activeToken = null;
+  let waitResumeResolver = null;
+
+  const engines = {
+    A: { audio: $('engineA'), bpm: null, bpmFailed: false, bpmLoading: false, track: null, rampTimer: null },
+    B: { audio: $('engineB'), bpm: null, bpmFailed: false, bpmLoading: false, track: null, rampTimer: null },
+  };
+
+  engines.A.audio.volume = masterVolume;
+  engines.B.audio.volume = 0;
+
+  function clamp01(v) {
+    if (!isFinite(v)) return 0;
+    return Math.max(0, Math.min(1, v));
+  }
+
+  function setStatus(s) {
+    statusEl.textContent = s;
+  }
+
+  function createCancelToken() {
+    return {
+      cancelled: false,
+      listeners: [],
+      cancel() {
+        if (this.cancelled) return;
+        this.cancelled = true;
+        for (const fn of this.listeners) {
+          try { fn(); } catch (_) {}
+        }
+        this.listeners = [];
+      },
+      onCancel(fn) {
+        if (this.cancelled) fn();
+        else this.listeners.push(fn);
+      },
+    };
+  }
+
+  function throwIfCancelled(token) {
+    if (token && token.cancelled) throw new Error('CANCELLED');
+  }
+
+  function sleepCancelable(ms, token) {
+    return new Promise((resolve, reject) => {
+      if (token && token.cancelled) return reject(new Error('CANCELLED'));
+      const onCancel = () => {
+        clearTimeout(id);
+        reject(new Error('CANCELLED'));
+      };
+      const id = setTimeout(() => {
+        if (token) {
+          const idx = token.listeners.indexOf(onCancel);
+          if (idx >= 0) token.listeners.splice(idx, 1);
+        }
+        resolve();
+      }, ms);
+      if (token) token.onCancel(onCancel);
+    });
+  }
+
+  function getLeadSec() {
+    const v = parseFloat(leadSecInput.value);
+    if (!isFinite(v)) return 15;
+    return Math.min(120, Math.max(3, v));
+  }
+
+  function getFadeSec() {
+    const v = parseFloat(fadeSecInput.value);
+    if (!isFinite(v)) return 6;
+    return Math.min(20, Math.max(2, v));
+  }
+
+  function formatTime(sec) {
+    if (!isFinite(sec) || sec < 0) sec = 0;
+    const s = Math.floor(sec);
+    const m = Math.floor(s / 60);
+    const r = s % 60;
+    return `${m}:${r.toString().padStart(2, '0')}`;
+  }
+
+  function getEffectiveDuration(track, audio) {
+    if (audio && isFinite(audio.duration) && audio.duration > 0) return audio.duration;
+    if (track && isFinite(track.duration) && track.duration > 0) return track.duration;
+    return 0;
+  }
+
+  async function fetchWithTimeout(url, options = {}, timeoutMs = 30000) {
+    const ctrl = new AbortController();
+    const id = setTimeout(() => ctrl.abort(), timeoutMs);
+    try {
+      return await fetch(url, { ...options, signal: ctrl.signal });
+    } finally {
+      clearTimeout(id);
+    }
+  }
+
+  function getDecodeCtx() {
+    if (!decodeCtx) {
+      const OfflineCtx = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+      try {
+        if (OfflineCtx) decodeCtx = new OfflineCtx(1, 1, 44100);
+        else decodeCtx = new (window.AudioContext || window.webkitAudioContext)();
+      } catch (e) {
+        decodeCtx = new (window.AudioContext || window.webkitAudioContext)();
+      }
+    }
+    return decodeCtx;
+  }
+
+  async function loadBeatDetector() {
+    if (analyzeFn) return analyzeFn;
+    try {
+      const mod = await import('https://esm.sh/web-audio-beat-detector');
+      analyzeFn = mod.analyze || (mod.default && mod.default.analyze);
+      if (analyzeFn) return analyzeFn;
+    } catch (e) {
+      console.warn('esm.sh failed', e);
+    }
+    try {
+      const mod = await import('https://cdn.skypack.dev/web-audio-beat-detector');
+      analyzeFn = mod.analyze || (mod.default && mod.default.analyze);
+      if (analyzeFn) return analyzeFn;
+    } catch (e) {
+      console.warn('skypack failed', e);
+    }
+    throw new Error('Не удалось загрузить модуль BPM');
+  }
+
+  function normalizeBpm(bpm) {
+    if (!bpm || !isFinite(bpm)) return bpm;
+    let b = bpm;
+    while (b < 80) b *= 2;
+    while (b > 170) b /= 2;
+    return b;
+  }
+
+  // Анализ сетки битов и стартовой точки (пропуск тишины/интро)
+  function analyzeBufferGeometry(audioBuffer, bpm) {
+    const result = { beatOffset: 0, cueStart: 0 };
+    if (!audioBuffer || !bpm || bpm < 40) return result;
+
+    const sr = audioBuffer.sampleRate;
+    const ch0 = audioBuffer.getChannelData(0);
+    const ch1 = audioBuffer.numberOfChannels > 1 ? audioBuffer.getChannelData(1) : null;
+    const maxSec = Math.min(audioBuffer.duration, 120);
+    const hop = Math.max(1, Math.floor(sr * 0.01)); // 10 мс
+    const n = Math.floor(maxSec * sr / hop);
+    if (n < 50) return result;
+
+    const env = new Float32Array(n);
+    for (let i = 0; i < n; i++) {
+      const start = i * hop;
+      const end = Math.min(start + hop, ch0.length);
+      let sum = 0;
+      for (let j = start; j < end; j++) {
+        const s = ch1 ? (ch0[j] + ch1[j]) * 0.5 : ch0[j];
+        sum += s * s;
+      }
+      env[i] = Math.sqrt(sum / Math.max(1, end - start));
+    }
+
+    let maxEnv = 0;
+    for (let i = 0; i < n; i++) if (env[i] > maxEnv) maxEnv = env[i];
+    if (maxEnv <= 0) return result;
+
+    // Положительная производная огибающей (onset)
+    const onset = new Float32Array(n);
+    for (let i = 1; i < n; i++) {
+      const d = env[i] - env[i - 1];
+      onset[i] = d > 0 ? d : 0;
+    }
+
+    const stepSec = hop / sr;
+    const beatDur = 60 / bpm;
+
+    // Ищем фазовый оффсет бита (0..beatDur) с шагом 10 мс
+    let bestOffset = 0;
+    let bestScore = -1;
+    const stepsPerBeat = Math.max(1, Math.round(beatDur / stepSec));
+    for (let s = 0; s < stepsPerBeat; s++) {
+      const offSec = s * stepSec;
+      let score = 0;
+      for (let t = offSec; t < maxSec - 0.05; t += beatDur) {
+        const idx = Math.round(t / stepSec);
+        if (idx > 0 && idx < n) score += onset[idx];
+      }
+      if (score > bestScore) {
+        bestScore = score;
+        bestOffset = offSec;
+      }
+    }
+    result.beatOffset = bestOffset;
+
+    // Ищем момент старта реальной музыки (пропуск долгой тишины/интро)
+    const thresh = maxEnv * 0.14;
+    let firstMusicIdx = 0;
+    const sustain = Math.max(1, Math.round(0.25 / stepSec));
+    for (let i = 0; i < n - sustain; i++) {
+      let ok = true;
+      for (let k = 0; k < sustain; k++) {
+        if (env[i + k] < thresh) { ok = false; break; }
+      }
+      if (ok) { firstMusicIdx = i; break; }
+    }
+    let cueSec = firstMusicIdx * stepSec;
+    // Привязываем cueStart к сетке битов
+    if (cueSec > 0.3) {
+      const beatIndex = Math.round((cueSec - bestOffset) / beatDur);
+      cueSec = Math.max(0, bestOffset + beatIndex * beatDur);
+    }
+    // Не пропускаем больше 25% трека
+    if (audioBuffer.duration > 30 && cueSec > audioBuffer.duration * 0.25) {
+      cueSec = 0;
+    }
+    result.cueStart = cueSec;
+    return result;
+  }
+
+  function streamUrlFor(track) {
+    return `/stream/${encodeURIComponent(track.video_id)}`;
+  }
+
+  function cacheAudioUrlFor(track) {
+    return `/cache-audio/${encodeURIComponent(track.video_id)}`;
+  }
+
+  function onBpmResolved(key, bpm) {
+    for (const k of ['A', 'B']) {
+      const e = engines[k];
+      if (e.track && String(e.track.video_id) === key) {
+        e.bpm = bpm;
+        e.bpmLoading = false;
+        e.bpmFailed = false;
+      }
+    }
+    updateUI();
+    updateQueueProgress();
+  }
+
+  function analyzeBpm(track) {
+    const key = String(track.video_id);
+    if (bpmCache.has(key)) return Promise.resolve(bpmCache.get(key));
+    if (bpmPromises.has(key)) return bpmPromises.get(key);
+
+    const p = (async () => {
+      if (track.duration && track.duration > MAX_BPM_DURATION) {
+        throw new Error('Слишком длинный трек для BPM-анализа');
+      }
+      const ctx = getDecodeCtx();
+      const analyze = await loadBeatDetector();
+      const resp = await fetch(cacheAudioUrlFor(track));
+      if (!resp.ok) throw new Error('HTTP ' + resp.status);
+      const buf = await resp.arrayBuffer();
+      const audioBuffer = await ctx.decodeAudioData(buf);
+      let bpm = await analyze(audioBuffer);
+      if (!bpm || !isFinite(bpm)) throw new Error('BPM не определён');
+      bpm = normalizeBpm(bpm);
+
+      const geom = analyzeBufferGeometry(audioBuffer, bpm);
+      trackAnalysis.set(key, {
+        bpm,
+        beatOffset: geom.beatOffset,
+        cueStart: geom.cueStart,
+      });
+
+      bpmCache.set(key, bpm);
+      onBpmResolved(key, bpm);
+      return bpm;
+    })();
+
+    bpmPromises.set(key, p);
+    p.finally(() => { bpmPromises.delete(key); }).catch(() => {});
+    return p;
+  }
+
+  function cancelRamp(engine) {
+    if (engine && engine.rampTimer) {
+      clearInterval(engine.rampTimer);
+      engine.rampTimer = null;
+    }
+  }
+
+  function waitBpm(engine, ms) {
+    return new Promise(resolve => {
+      if (engine.bpm) return resolve(engine.bpm);
+      if (engine.bpmFailed) return resolve(null);
+      const t0 = Date.now();
+      const id = setInterval(() => {
+        if (engine.bpm) {
+          clearInterval(id);
+          resolve(engine.bpm);
+        } else if (engine.bpmFailed || Date.now() - t0 > ms) {
+          clearInterval(id);
+          resolve(null);
+        }
+      }, 100);
+    });
+  }
+
+  function loadTrackIntoEngine(key, track, initialVolume = null) {
+    const e = engines[key];
+    cancelRamp(e);
+    try { e.audio.pause(); } catch (_) {}
+    e.audio.removeAttribute('src');
+    e.audio.load();
+
+    e.track = track;
+    e.audio.playbackRate = 1;
+    e.audio.defaultPlaybackRate = 1;
+    e.audio.preservesPitch = true;
+    if ('mozPreservesPitch' in e.audio) e.audio.mozPreservesPitch = true;
+    if ('webkitPreservesPitch' in e.audio) e.audio.webkitPreservesPitch = true;
+
+    e.audio.src = streamUrlFor(track);
+    e.audio.load();
+
+    e.audio.volume = clamp01(
+      initialVolume !== null ? initialVolume : (key === activeKey ? masterVolume : 0.001)
+    );
+
+    const id = String(track.video_id);
+    const cachedBpm = bpmCache.get(id);
+    e.bpm = cachedBpm || null;
+    e.bpmFailed = false;
+    e.bpmLoading = !cachedBpm;
+
+    if (!cachedBpm) {
+      analyzeBpm(track)
+        .then(bpm => {
+          e.bpm = bpm;
+          e.bpmLoading = false;
+          e.bpmFailed = false;
+          if (key === activeKey && e.track === track) updateUI();
+          updateQueueProgress();
+        })
+        .catch(err => {
+          console.warn('BPM error:', err);
+          e.bpmFailed = true;
+          e.bpmLoading = false;
+          if (key === activeKey && e.track === track) updateUI();
+        });
+    }
+
+    if (key === activeKey) updateUI();
+  }
+
+  function waitCanPlay(audio, timeoutMs = 180000, token = null) {
+    return new Promise((resolve, reject) => {
+      if (token && token.cancelled) return reject(new Error('CANCELLED'));
+      if (audio.error) return reject(new Error('Ошибка загрузки аудио'));
+      if (audio.readyState >= 2) return resolve();
+
+      let finished = false;
+      const cleanup = () => {
+        if (finished) return;
+        finished = true;
+        audio.removeEventListener('loadeddata', onReady);
+        audio.removeEventListener('canplay', onReady);
+        audio.removeEventListener('error', onErr);
+        clearTimeout(tm);
+      };
+      const onReady = () => { cleanup(); resolve(); };
+      const onErr = () => { cleanup(); reject(new Error('Ошибка загрузки аудио')); };
+      const onCancel = () => { cleanup(); reject(new Error('CANCELLED')); };
+      const tm = setTimeout(() => {
+        cleanup();
+        reject(new Error('Таймаут загрузки аудио'));
+      }, timeoutMs);
+
+      audio.addEventListener('loadeddata', onReady);
+      audio.addEventListener('canplay', onReady);
+      audio.addEventListener('error', onErr);
+      if (token) token.onCancel(onCancel);
+      if (audio.networkState === 0) audio.load();
+    });
+  }
+
+  function waitSeeked(audio, token = null, timeoutMs = 3000) {
+    return new Promise((resolve) => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        audio.removeEventListener('seeked', onSeek);
+        audio.removeEventListener('canplay', onSeek);
+        clearTimeout(tm);
+        resolve();
+      };
+      const onSeek = () => finish();
+      const tm = setTimeout(finish, timeoutMs);
+      audio.addEventListener('seeked', onSeek);
+      audio.addEventListener('canplay', onSeek);
+      if (token) token.onCancel(finish);
+    });
+  }
+
+  async function safePlay(audio, token = null) {
+    throwIfCancelled(token);
+    if (audio.error) throw new Error('Ошибка загрузки аудио');
+    if (audio.readyState < 2) await waitCanPlay(audio, 180000, token);
+    throwIfCancelled(token);
+    try {
+      await audio.play();
+    } catch (e) {
+      if (e.name !== 'AbortError') throw e;
+    }
+  }
+
+  async function waitForUserResume(token) {
+    if (!userPaused) return;
+    setStatus('Следующий трек готов. Нажми ▶ для перехода.');
+    await new Promise((resolve, reject) => {
+      const onCancel = () => reject(new Error('CANCELLED'));
+      if (token) token.onCancel(onCancel);
+      waitResumeResolver = () => {
+        resolve();
+        waitResumeResolver = null;
+      };
+    });
+  }
+
+  function pushHistory(track) {
+    if (!track) return;
+    history.push(track);
+    if (history.length > MAX_HISTORY) history.shift();
+  }
+
+  function updateProgressUI() {
+    const e = engines[activeKey];
+    const a = e.audio;
+    const dur = getEffectiveDuration(currentTrack, a);
+    const cur = isFinite(a.currentTime) ? a.currentTime : 0;
+
+    if (!seeking) {
+      progressBar.value = dur ? Math.round((cur / dur) * 1000) : 0;
+      timeCurrent.textContent = formatTime(cur);
+      timeDuration.textContent = formatTime(dur);
+    }
+  }
+
+  function updateQueueProgress() {
+    const rows = queueList.querySelectorAll('.queue-item');
+    rows.forEach((row) => {
+      const id = row.dataset.id;
+      if (!id) return;
+      const st = statuses[id] || {};
+      const bpm = bpmCache.get(id);
+      const statusSpan = row.querySelector('.q-status');
+      const fill = row.querySelector('.mini-fill');
+
+      let pct = 0;
+      let text = '—';
+
+      if (bpm) {
+        pct = 100;
+        text = `готов • ${bpm.toFixed(0)} BPM`;
+      } else if (st.status === 'done') {
+        pct = 100;
+        text = bpmPromises.has(id) ? 'анализ BPM...' : 'готов';
+      } else if (st.status === 'downloading') {
+        pct = st.percent || 0;
+        text = `загрузка ${pct}%`;
+      } else if (st.status === 'queued') {
+        pct = 0;
+        text = 'в очереди на загрузку';
+      } else if (st.status === 'error') {
+        pct = 100;
+        text = 'ошибка загрузки';
+      } else {
+        pct = 0;
+        text = '—';
+      }
+
+      if (statusSpan) statusSpan.textContent = text;
+      if (fill) fill.style.width = pct + '%';
+    });
+
+    const curMeta = queueList.querySelector('.current-meta');
+    if (curMeta) {
+      const e = engines[activeKey];
+      let bpmText = '';
+      if (currentTrack) {
+        if (e.bpm) bpmText = ` • ${e.bpm.toFixed(0)} BPM`;
+        else if (e.bpmLoading) bpmText = ' • BPM...';
+      }
+      curMeta.textContent = currentTrack ? ('Сейчас играет' + bpmText) : 'Ничего не играет';
+    }
+  }
+
+  function updatePrepProgress() {
+    if (!busy && !isCrossfading) {
+      prepRow.style.display = 'none';
+      return;
+    }
+    prepRow.style.display = 'flex';
+
+    if (crossfadeState) {
+      const st = crossfadeState;
+      let elapsed = st.elapsedMs;
+      const bothPaused = st.cur.audio.paused && st.nxt.audio.paused;
+      if (!bothPaused) elapsed += Date.now() - st.lastUpdate;
+      const pct = Math.min(100, Math.max(0, Math.round(elapsed * 100 / st.fadeMs)));
+      prepLabel.textContent = st.label || ('Кроссфейд: ' + (currentTrack ? currentTrack.title : ''));
+      prepFill.style.width = pct + '%';
+      prepPercent.textContent = pct + '%';
+      cancelPrepBtn.style.display = 'none';
+      return;
+    }
+
+    cancelPrepBtn.style.display = pendingTarget ? 'inline-flex' : 'none';
+
+    if (pendingTarget && pendingTarget.track) {
+      const t = pendingTarget.track;
+      const id = String(t.video_id);
+      const st = statuses[id] || {};
+      const bpm = bpmCache.get(id);
+      let pct = st.percent || 0;
+      let text = 'Подготовка: ' + t.title;
+
+      if (bpm) {
+        text = 'Загрузка в плеер: ' + t.title;
+        pct = Math.max(pct, 95);
+      } else if (st.status === 'done') {
+        if (bpmPromises.has(id) || engines[nxtEngineKey()]?.bpmLoading) {
+          text = 'Анализ BPM: ' + t.title;
+          pct = Math.max(pct, 90);
+        } else {
+          text = 'Загрузка в плеер: ' + t.title;
+          pct = Math.max(pct, 95);
+        }
+      } else if (st.status === 'downloading') {
+        text = `Загрузка: ${t.title} — ${pct}%`;
+      } else if (st.status === 'queued') {
+        text = 'В очереди на загрузку: ' + t.title;
+        pct = 0;
+      } else if (st.status === 'idle') {
+        text = 'Подготовка: ' + t.title;
+        pct = 0;
+      } else if (st.status === 'error') {
+        text = 'Ошибка загрузки: ' + t.title;
+        pct = 100;
+      }
+
+      prepLabel.textContent = text;
+      prepFill.style.width = pct + '%';
+      prepPercent.textContent = pct + '%';
+      return;
+    }
+
+    prepLabel.textContent = 'Подготовка...';
+    prepFill.style.width = '0%';
+    prepPercent.textContent = '';
+  }
+
+  function nxtEngineKey() {
+    return activeKey === 'A' ? 'B' : 'A';
+  }
+
+  function updateUI() {
+    const e = engines[activeKey];
+    const title = currentTrack ? currentTrack.title : 'Ничего не играет';
+    currentTitle.textContent = title;
+    currentTitle.title = title;
+    document.title = currentTrack ? `${title} — Pocket Auto-DJ` : 'Pocket Auto-DJ';
+
+    let bpmText = 'BPM: —';
+    if (currentTrack) {
+      if (e.bpm) bpmText = `BPM: ${e.bpm.toFixed(1)}`;
+      else if (e.bpmLoading) bpmText = 'BPM: …';
+      else bpmText = 'BPM: —';
+    }
+    bpmBadge.textContent = bpmText;
+
+    const playing = !!(currentTrack && !e.audio.paused && !e.audio.ended);
+    playPauseBtn.textContent = playing ? '⏸' : '▶';
+
+    const curBtn = queueList.querySelector('.q-play-cur');
+    if (curBtn) curBtn.textContent = playing ? '⏸' : '▶';
+
+    const locked = busy || isCrossfading;
+    prevBtn.disabled = locked || history.length === 0;
+    nextBtn.disabled = locked || upNext.length === 0;
+    playPauseBtn.disabled = !currentTrack && !crossfadeState;
+    clearQueueBtn.disabled = locked || upNext.length === 0;
+    progressBar.disabled = false;
+
+    searchActionButtons.forEach(b => { b.disabled = locked; });
+
+    queueCount.textContent = `(${upNext.length}/${MAX_UPNEXT})`;
+    updateProgressUI();
+    updatePrepProgress();
+    updateQueueProgress();
+  }
+
+  function setBusy(v) {
+    busy = v;
+    updateUI();
+    renderQueue();
+    updatePrepProgress();
+  }
+
+  function moveUpNext(index, dir) {
+    if (busy || isCrossfading) return;
+    const j = index + dir;
+    if (j < 0 || j >= upNext.length) return;
+    [upNext[index], upNext[j]] = [upNext[j], upNext[index]];
+    renderQueue();
+    updateUI();
+    scheduleBpmPrefetch();
+  }
+
+  function renderQueue() {
+    queueList.innerHTML = '';
+    const locked = busy || isCrossfading;
+
+    if (!history.length && !currentTrack && !upNext.length) {
+      queueList.innerHTML = '<div class="item" style="color:#6b7c8f;">Список пуст</div>';
+      queueCount.textContent = `(0/${MAX_UPNEXT})`;
+      return;
+    }
+
+    history.forEach((t, i) => {
+      const row = document.createElement('div');
+      row.className = 'item history-item';
+      row.dataset.id = String(t.video_id);
+
+      const playBtn = document.createElement('button');
+      playBtn.className = 'ghost icon-only q-play';
+      playBtn.type = 'button';
+      playBtn.textContent = '▶';
+      playBtn.title = 'Вернуться к треку';
+      playBtn.disabled = locked;
+      playBtn.onclick = (e) => {
+        e.stopPropagation();
+        playHistoryAt(i);
+      };
+
+      const main = document.createElement('div');
+      main.className = 'q-main';
+      main.onclick = () => playHistoryAt(i);
+
+      const title = document.createElement('div');
+      title.className = 'title';
+      title.textContent = t.title;
+
+      const meta = document.createElement('div');
+      meta.className = 'q-meta';
+      const bpm = bpmCache.get(String(t.video_id));
+      meta.textContent = 'Предыдущий' + (bpm ? ` • ${bpm.toFixed(0)} BPM` : '');
+
+      main.appendChild(title);
+      main.appendChild(meta);
+
+      row.appendChild(playBtn);
+      row.appendChild(main);
+      queueList.appendChild(row);
+    });
+
+    const curRow = document.createElement('div');
+    curRow.className = 'item current-item';
+
+    const curPlay = document.createElement('button');
+    curPlay.className = 'ghost icon-only q-play-cur';
+    curPlay.type = 'button';
+    const activeE = engines[activeKey];
+    curPlay.textContent = currentTrack && !activeE.audio.paused && !activeE.audio.ended ? '⏸' : '▶';
+    curPlay.disabled = !currentTrack;
+    curPlay.onclick = () => togglePlayPause();
+
+    const curMain = document.createElement('div');
+    curMain.className = 'q-main';
+    curMain.onclick = () => { if (currentTrack) togglePlayPause(); };
+
+    const curTitle = document.createElement('div');
+    curTitle.className = 'title';
+    curTitle.textContent = currentTrack ? currentTrack.title : 'Ничего не играет';
+
+    const curMeta = document.createElement('div');
+    curMeta.className = 'q-meta current-meta';
+    let bpmText = '';
+    if (currentTrack) {
+      if (activeE.bpm) bpmText = ` • ${activeE.bpm.toFixed(0)} BPM`;
+      else if (activeE.bpmLoading) bpmText = ' • BPM...';
+    }
+    curMeta.textContent = currentTrack ? ('Сейчас играет' + bpmText) : 'Ничего не играет';
+
+    curMain.appendChild(curTitle);
+    curMain.appendChild(curMeta);
+    curRow.appendChild(curPlay);
+    curRow.appendChild(curMain);
+    queueList.appendChild(curRow);
+
+    upNext.forEach((t, i) => {
+      const row = document.createElement('div');
+      row.className = 'item queue-item';
+      row.dataset.id = String(t.video_id);
+
+      const playBtn = document.createElement('button');
+      playBtn.className = 'ghost icon-only q-play';
+      playBtn.type = 'button';
+      playBtn.textContent = '▶';
+      playBtn.title = 'Включить сейчас';
+      playBtn.disabled = locked;
+      playBtn.onclick = (e) => {
+        e.stopPropagation();
+        if (busy || isCrossfading) {
+          setStatus('Идёт переход/загрузка, подожди...');
+          return;
+        }
+        playNow(t, { queueIndex: i });
+      };
+
+      const main = document.createElement('div');
+      main.className = 'q-main';
+      main.title = 'Включить сейчас';
+      main.onclick = () => {
+        if (busy || isCrossfading) {
+          setStatus('Идёт переход/загрузка, подожди...');
+          return;
+        }
+        playNow(t, { queueIndex: i });
+      };
+
+      const title = document.createElement('div');
+      title.className = 'title';
+      title.textContent = `${i + 1}. ${t.title}`;
+
+      const meta = document.createElement('div');
+      meta.className = 'q-meta';
+      const statusSpan = document.createElement('span');
+      statusSpan.className = 'q-status';
+      statusSpan.textContent = '—';
+      const bar = document.createElement('div');
+      bar.className = 'mini-bar';
+      const fill = document.createElement('div');
+      fill.className = 'mini-fill';
+      bar.appendChild(fill);
+      meta.appendChild(statusSpan);
+      meta.appendChild(bar);
+
+      main.appendChild(title);
+      main.appendChild(meta);
+
+      const actions = document.createElement('div');
+      actions.className = 'q-actions';
+
+      const upBtn = document.createElement('button');
+      upBtn.className = 'ghost icon-only';
+      upBtn.type = 'button';
+      upBtn.textContent = '▲';
+      upBtn.title = 'Выше';
+      upBtn.disabled = locked || i === 0;
+      upBtn.onclick = (e) => { e.stopPropagation(); moveUpNext(i, -1); };
+
+      const downBtn = document.createElement('button');
+      downBtn.className = 'ghost icon-only';
+      downBtn.type = 'button';
+      downBtn.textContent = '▼';
+      downBtn.title = 'Ниже';
+      downBtn.disabled = locked || i === upNext.length - 1;
+      downBtn.onclick = (e) => { e.stopPropagation(); moveUpNext(i, 1); };
+
+      const remove = document.createElement('button');
+      remove.className = 'ghost icon-only q-remove';
+      remove.type = 'button';
+      remove.textContent = '✕';
+      remove.title = 'Убрать';
+      remove.disabled = locked;
+      remove.onclick = (e) => {
+        e.stopPropagation();
+        if (busy || isCrossfading) return;
+        upNext.splice(i, 1);
+        renderQueue();
+        updateUI();
+        requestPrecache();
+        scheduleBpmPrefetch();
+      };
+
+      actions.appendChild(upBtn);
+      actions.appendChild(downBtn);
+      actions.appendChild(remove);
+
+      row.appendChild(playBtn);
+      row.appendChild(main);
+      row.appendChild(actions);
+      queueList.appendChild(row);
+    });
+
+    queueCount.textContent = `(${upNext.length}/${MAX_UPNEXT})`;
+    updateQueueProgress();
+  }
+
+  function requestPrecache() {
+    const ids = upNext.map(t => String(t.video_id));
+    for (const id of ids) {
+      if (!statuses[id]) statuses[id] = { status: 'queued', percent: 0 };
+    }
+    updateQueueProgress();
+
+    if (!ids.length) return;
+    fetch('/precache', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ids }),
+    }).catch(() => {});
+  }
+
+  function scheduleBpmPrefetch() {
+    if (bpmPrefetchRunning) return;
+    setTimeout(runBpmPrefetch, 150);
+  }
+
+  async function runBpmPrefetch() {
+    if (bpmPrefetchRunning || busy || isCrossfading) return;
+    const candidates = upNext
+      .slice(0, BPM_PREFETCH_COUNT)
+      .filter(t => !bpmCache.has(String(t.video_id)) && !bpmPromises.has(String(t.video_id)));
+
+    if (!candidates.length) return;
+
+    const t = candidates[0];
+    const id = String(t.video_id);
+    const st = statuses[id];
+    if (!st || (st.status !== 'done' && st.status !== 'idle')) return;
+
+    bpmPrefetchRunning = true;
+    updateQueueProgress();
+    try {
+      await analyzeBpm(t);
+    } catch (e) {
+      console.warn('prefetch bpm', e);
+    } finally {
+      bpmPrefetchRunning = false;
+      updateQueueProgress();
+      updateUI();
+      setTimeout(runBpmPrefetch, 200);
+    }
+  }
+
+  function cleanupNextEngine(key) {
+    const e = engines[key];
+    if (!e) return;
+    cancelRamp(e);
+    try {
+      e.audio.pause();
+      e.audio.currentTime = 0;
+      e.audio.volume = 0;
+      e.audio.playbackRate = 1;
+    } catch (_) {}
+  }
+
+  async function startTrackImmediately(track, opts = {}) {
+    const token = opts.token || activeToken;
+    const key = activeKey;
+    const otherKey = key === 'A' ? 'B' : 'A';
+    cleanupNextEngine(otherKey);
+
+    pendingTarget = { track, phase: 'start' };
+    updatePrepProgress();
+
+    loadTrackIntoEngine(key, track, masterVolume);
+
+    try {
+      await safePlay(engines[key].audio, token);
+    } catch (e) {
+      pendingTarget = null;
+      if (e.message === 'CANCELLED') {
+        cleanupNextEngine(key);
+        setStatus('Переход отменён');
+        return false;
+      }
+      throw e;
+    }
+
+    currentTrack = track;
+    activeKey = key;
+    userPaused = false;
+    autoTriggeredForId = null;
+    pendingTarget = null;
+    updateUI();
+    updateMediaSession();
+    setStatus('Играет: ' + track.title);
+
+    if (opts.onStarted) opts.onStarted();
+    return true;
+  }
+
+  function updateCrossfade() {
+    if (!crossfadeState) return;
+    const st = crossfadeState;
+    const now = Date.now();
+    const bothPaused = st.cur.audio.paused && st.nxt.audio.paused;
+    if (!bothPaused) {
+      st.elapsedMs += now - st.lastUpdate;
+    }
+    st.lastUpdate = now;
+
+    const t = Math.min(1, st.elapsedMs / st.fadeMs);
+
+    // S-кривая: входящий появляется чуть активнее, уходящий плавно тает
+    const curGain = Math.pow(Math.cos(t * Math.PI / 2), 1.15);
+    const nxtGain = Math.pow(Math.sin(t * Math.PI / 2), 0.85);
+
+    try {
+      st.cur.audio.volume = clamp01(masterVolume * curGain);
+      st.nxt.audio.volume = clamp01(masterVolume * Math.max(0.005, nxtGain));
+
+      // Скорость уходящего трека меняется за первые 65% кроссфейда
+      const rateT = Math.min(1, t / 0.65);
+      const rate = st.curStartRate + (st.curTargetRate - st.curStartRate) * rateT;
+      if (Math.abs(st.cur.audio.playbackRate - rate) > 0.0005) {
+        st.cur.audio.playbackRate = rate;
+      }
+      if (st.nxt.audio.playbackRate !== 1) {
+        st.nxt.audio.playbackRate = 1;
+      }
+    } catch (_) {}
+
+    if (t >= 1) finishCrossfade();
+  }
+
+  function finishCrossfade() {
+    if (!crossfadeState) return;
+    const st = crossfadeState;
+    crossfadeState = null;
+
+    const { cur, nxt } = st;
+    try {
+      cancelRamp(cur);
+      cancelRamp(nxt);
+      cur.audio.pause();
+      cur.audio.currentTime = 0;
+      cur.audio.volume = 0;
+      cur.audio.playbackRate = 1;
+      nxt.audio.volume = masterVolume;
+      nxt.audio.playbackRate = 1;
+      nxt.audio.defaultPlaybackRate = 1;
+    } catch (_) {}
+
+    isCrossfading = false;
+    updateUI();
+    updateMediaSession();
+    if (currentTrack) setStatus('Играет: ' + currentTrack.title);
+    if (st.resolve) st.resolve(true);
+  }
+
+  async function performCrossfadeTo(targetTrack, opts = {}) {
+    if (isCrossfading) return false;
+    const token = opts.token || activeToken;
+    isCrossfading = true;
+
+    const curKey = activeKey;
+    const nxtKey = curKey === 'A' ? 'B' : 'A';
+    const cur = engines[curKey];
+    const nxt = engines[nxtKey];
+
+    pendingTarget = { track: targetTrack, phase: 'prepare' };
+    updatePrepProgress();
+
+    try {
+      loadTrackIntoEngine(nxtKey, targetTrack, 0.005);
+      nxt.audio.playbackRate = 1;
+
+      await waitCanPlay(nxt.audio, 180000, token);
+      throwIfCancelled(token);
+
+      if (userPaused) {
+        await waitForUserResume(token);
+        throwIfCancelled(token);
+      }
+
+      const curAlive = !cur.audio.ended && !cur.audio.paused && cur.audio.readyState >= 2;
+
+      if (!curAlive) {
+        cancelRamp(nxt);
+        nxt.audio.playbackRate = 1;
+        nxt.audio.volume = masterVolume;
+        await safePlay(nxt.audio, token);
+
+        activeKey = nxtKey;
+        currentTrack = targetTrack;
+        userPaused = false;
+        autoTriggeredForId = null;
+        pendingTarget = null;
+
+        cleanupNextEngine(curKey);
+
+        updateUI();
+        updateMediaSession();
+        isCrossfading = false;
+        setStatus('Играет: ' + targetTrack.title);
+        if (opts.onStarted) opts.onStarted();
+        return true;
+      }
+
+      const bpmNext = nxt.bpm ? nxt.bpm : await waitBpm(nxt, 1200);
+      throwIfCancelled(token);
+
+      // Подрезаем тишину/длинное интро у входящего трека, если он уже в кэше (seekable)
+      const nxtId = String(targetTrack.video_id);
+      const nxtInfo = trackAnalysis.get(nxtId);
+      if (nxtInfo && nxtInfo.cueStart > 1) {
+        const nxtDur = getEffectiveDuration(targetTrack, nxt.audio);
+        if (nxtDur > nxtInfo.cueStart + 15 && isFinite(nxt.audio.duration) && nxt.audio.duration > 0) {
+          try {
+            nxt.audio.currentTime = nxtInfo.cueStart;
+            await waitSeeked(nxt.audio, token, 1500);
+          } catch (_) {}
+        }
+      }
+
+      if (userPaused) {
+        await waitForUserResume(token);
+        throwIfCancelled(token);
+      }
+
+      const curBpm = cur.bpm;
+      let curTargetRate = 1;
+      let bpmLabel = '';
+      if (curBpm && bpmNext) {
+        const rawRate = bpmNext / curBpm;
+        curTargetRate = Math.min(1 + MAX_RATE_SHIFT, Math.max(1 - MAX_RATE_SHIFT, rawRate));
+        const diffPct = (curTargetRate - 1) * 100;
+        bpmLabel = ` (${curBpm.toFixed(0)}→${bpmNext.toFixed(0)} BPM, ${diffPct >= 0 ? '+' : ''}${diffPct.toFixed(1)}%)`;
+      }
+
+      const curStartRate = cur.audio.playbackRate || 1;
+      nxt.audio.playbackRate = 1;
+
+      // Ждём ближайшую границу 4-дольного такта (downbeat) уходящего трека
+      const curId = currentTrack ? String(currentTrack.video_id) : '';
+      const curInfo = curId ? trackAnalysis.get(curId) : null;
+      if (curInfo && curBpm && cur.audio.readyState >= 2) {
+        const curBpmEff = curBpm * curStartRate;
+        const beatDur = 60 / curBpmEff;
+        const offset = curInfo.beatOffset || 0;
+        const beatFloat = (cur.audio.currentTime - offset) / beatDur;
+        const nextBeat = Math.ceil(beatFloat);
+        let nextDownbeat = Math.ceil(beatFloat / 4) * 4;
+        let waitBeats = nextDownbeat - beatFloat;
+        let waitMs = waitBeats * beatDur * 1000;
+        // Если до downbeat далеко — ждём хотя бы следующий бит
+        if (waitMs > 2500) {
+          waitMs = (nextBeat - beatFloat) * beatDur * 1000;
+        }
+        if (waitMs > 30 && waitMs < 2500) {
+          await sleepCancelable(waitMs, token);
+        }
+      }
+
+      if (userPaused) {
+        await waitForUserResume(token);
+        throwIfCancelled(token);
+      }
+
+      if (cur.audio.ended || cur.audio.paused) {
+        nxt.audio.volume = masterVolume;
+        nxt.audio.playbackRate = 1;
+        await safePlay(nxt.audio, token);
+
+        activeKey = nxtKey;
+        currentTrack = targetTrack;
+        userPaused = false;
+        autoTriggeredForId = null;
+        pendingTarget = null;
+
+        cleanupNextEngine(curKey);
+
+        updateUI();
+        updateMediaSession();
+        isCrossfading = false;
+        setStatus('Играет: ' + targetTrack.title);
+        if (opts.onStarted) opts.onStarted();
+        return true;
+      }
+
+      nxt.audio.volume = 0.005;
+      nxt.audio.playbackRate = 1;
+      await safePlay(nxt.audio, token);
+
+      activeKey = nxtKey;
+      currentTrack = targetTrack;
+      userPaused = false;
+      autoTriggeredForId = null;
+      pendingTarget = null;
+
+      updateUI();
+      updateMediaSession();
+      if (opts.onStarted) opts.onStarted();
+
+      const fadeSec = getFadeSec();
+      crossfadeState = {
+        cur,
+        nxt,
+        curKey,
+        nxtKey,
+        elapsedMs: 0,
+        lastUpdate: Date.now(),
+        fadeMs: fadeSec * 1000,
+        curStartRate,
+        curTargetRate,
+        label: `Кроссфейд${bpmLabel}: ${targetTrack.title}`,
+        resolve: null,
+      };
+
+      const promise = new Promise(res => { crossfadeState.resolve = res; });
+
+      updateCrossfade();
+      setStatus(`Кроссфейд${bpmLabel}: ${targetTrack.title}`);
+
+      await promise;
+      return true;
+    } catch (e) {
+      if (e.message === 'CANCELLED') {
+        try { cleanupNextEngine(nxtKey); } catch (_) {}
+        try { if (cur) cur.audio.volume = masterVolume; } catch (_) {}
+        crossfadeState = null;
+        isCrossfading = false;
+        pendingTarget = null;
+        updateUI();
+        updatePrepProgress();
+        setStatus('Переход отменён');
+        return false;
+      }
+      console.error(e);
+      try { if (cur) cur.audio.volume = masterVolume; } catch (_) {}
+      try { cleanupNextEngine(nxtKey); } catch (_) {}
+      crossfadeState = null;
+      isCrossfading = false;
+      pendingTarget = null;
+      updateUI();
+      updatePrepProgress();
+      setStatus('Ошибка перехода: ' + e.message);
+      return false;
+    }
+  }
+
+  function cancelTransition() {
+    if (activeToken) {
+      activeToken.cancel();
+      activeToken = null;
+    }
+    if (waitResumeResolver) {
+      waitResumeResolver = null;
+    }
+    if (crossfadeState) {
+      const st = crossfadeState;
+      crossfadeState = null;
+      try {
+        cancelRamp(st.nxt);
+        cleanupNextEngine(st.nxt === engines.A ? 'A' : 'B');
+        st.cur.audio.volume = masterVolume;
+        st.cur.audio.playbackRate = 1;
+      } catch (_) {}
+      if (st.resolve) st.resolve(false);
+    }
+    const otherKey = activeKey === 'A' ? 'B' : 'A';
+    cleanupNextEngine(otherKey);
+    try {
+      engines[activeKey].audio.volume = masterVolume;
+      engines[activeKey].audio.playbackRate = 1;
+    } catch (_) {}
+    pendingTarget = null;
+    isCrossfading = false;
+    busy = false;
+    updateUI();
+    renderQueue();
+    updatePrepProgress();
+    setStatus('Переход отменён');
+  }
+
+  async function goNext(auto = false) {
+    if (busy || isCrossfading) {
+      if (!auto) setStatus('Идёт переход/загрузка, подожди...');
+      return;
+    }
+    if (!upNext.length) {
+      if (!auto) setStatus('Очередь пуста');
+      return;
+    }
+
+    const token = createCancelToken();
+    activeToken = token;
+    setBusy(true);
+
+    const prevTrack = currentTrack;
+    const nextTrack = upNext[0];
+    const curAudio = prevTrack ? engines[activeKey].audio : null;
+    const wasPlaying = !!(prevTrack && curAudio && !curAudio.paused && !curAudio.ended);
+
+    const onStarted = () => {
+      const idx = upNext.findIndex(t => t.video_id === nextTrack.video_id);
+      if (idx >= 0) upNext.splice(idx, 1);
+      if (prevTrack) pushHistory(prevTrack);
+      renderQueue();
+      requestPrecache();
+      scheduleBpmPrefetch();
+      updateUI();
+    };
+
+    try {
+      let ok = false;
+      if (prevTrack && wasPlaying) {
+        ok = await performCrossfadeTo(nextTrack, { onStarted, token });
+      } else {
+        ok = await startTrackImmediately(nextTrack, { onStarted, token });
+      }
+
+      if (!ok && auto && currentTrack) {
+        autoTriggeredForId = currentTrack.video_id + ':failed';
+      }
+    } catch (e) {
+      if (e.message !== 'CANCELLED') {
+        console.error(e);
+        setStatus('Ошибка перехода: ' + e.message);
+      }
+      pendingTarget = null;
+    } finally {
+      if (activeToken === token) activeToken = null;
+      pendingTarget = null;
+      setBusy(false);
+      updatePrepProgress();
+    }
+  }
+
+  async function goPrev() {
+    if (busy || isCrossfading) {
+      setStatus('Идёт переход/загрузка, подожди...');
+      return;
+    }
+    if (!history.length) {
+      setStatus('Нет предыдущих треков');
+      return;
+    }
+
+    const token = createCancelToken();
+    activeToken = token;
+    setBusy(true);
+
+    const prevTrack = currentTrack;
+    const target = history[history.length - 1];
+    const curAudio = prevTrack ? engines[activeKey].audio : null;
+    const wasPlaying = !!(prevTrack && curAudio && !curAudio.paused && !curAudio.ended);
+
+    const onStarted = () => {
+      history.pop();
+      if (prevTrack) {
+        upNext.unshift(prevTrack);
+        if (upNext.length > MAX_UPNEXT) upNext.pop();
+      }
+      renderQueue();
+      requestPrecache();
+      scheduleBpmPrefetch();
+      updateUI();
+    };
+
+    try {
+      if (prevTrack && wasPlaying) {
+        await performCrossfadeTo(target, { onStarted, token });
+      } else {
+        await startTrackImmediately(target, { onStarted, token });
+      }
+    } catch (e) {
+      if (e.message !== 'CANCELLED') {
+        console.error(e);
+        setStatus('Ошибка перехода: ' + e.message);
+      }
+      pendingTarget = null;
+    } finally {
+      if (activeToken === token) activeToken = null;
+      pendingTarget = null;
+      setBusy(false);
+      updatePrepProgress();
+    }
+  }
+
+  async function playHistoryAt(index) {
+    if (busy || isCrossfading) {
+      setStatus('Идёт переход/загрузка, подожди...');
+      return;
+    }
+    if (index < 0 || index >= history.length) return;
+
+    const token = createCancelToken();
+    activeToken = token;
+    setBusy(true);
+
+    const target = history[index];
+    const prevTrack = currentTrack;
+    const curAudio = prevTrack ? engines[activeKey].audio : null;
+    const wasPlaying = !!(prevTrack && curAudio && !curAudio.paused && !curAudio.ended);
+
+    const newHistory = history.slice(0, index);
+    const newerHistory = history.slice(index + 1);
+    const newUpNext = [...newerHistory, ...(prevTrack ? [prevTrack] : []), ...upNext].slice(0, MAX_UPNEXT);
+
+    const onStarted = () => {
+      history.length = 0;
+      history.push(...newHistory);
+      upNext.length = 0;
+      upNext.push(...newUpNext);
+      renderQueue();
+      requestPrecache();
+      scheduleBpmPrefetch();
+      updateUI();
+    };
+
+    try {
+      if (prevTrack && wasPlaying) {
+        await performCrossfadeTo(target, { onStarted, token });
+      } else {
+        await startTrackImmediately(target, { onStarted, token });
+      }
+    } catch (e) {
+      if (e.message !== 'CANCELLED') {
+        console.error(e);
+        setStatus('Ошибка перехода: ' + e.message);
+      }
+      pendingTarget = null;
+    } finally {
+      if (activeToken === token) activeToken = null;
+      pendingTarget = null;
+      setBusy(false);
+      updatePrepProgress();
+    }
+  }
+
+  async function playNow(track, opts = {}) {
+    if (busy || isCrossfading) {
+      setStatus('Идёт переход/загрузка, подожди...');
+      return;
+    }
+
+    const token = createCancelToken();
+    activeToken = token;
+    setBusy(true);
+
+    const prevTrack = currentTrack;
+    const curAudio = prevTrack ? engines[activeKey].audio : null;
+    const wasPlaying = !!(prevTrack && curAudio && !curAudio.paused && !curAudio.ended);
+
+    const onStarted = () => {
+      if (opts.queueIndex != null) {
+        const idx = opts.queueIndex;
+        if (upNext[idx] && upNext[idx].video_id === track.video_id) {
+          upNext.splice(idx, 1);
+        }
+      }
+      if (prevTrack) pushHistory(prevTrack);
+      renderQueue();
+      requestPrecache();
+      scheduleBpmPrefetch();
+      updateUI();
+    };
+
+    try {
+      if (prevTrack && wasPlaying) {
+        await performCrossfadeTo(track, { onStarted, token });
+      } else {
+        await startTrackImmediately(track, { onStarted, token });
+      }
+    } catch (e) {
+      if (e.message !== 'CANCELLED') {
+        console.error(e);
+        setStatus('Ошибка: ' + e.message);
+      }
+      pendingTarget = null;
+    } finally {
+      if (activeToken === token) activeToken = null;
+      pendingTarget = null;
+      setBusy(false);
+      updatePrepProgress();
+    }
+  }
+
+  async function resumePlayback() {
+    userPaused = false;
+    if (!currentTrack) {
+      if (upNext.length) await goNext(false);
+      else setStatus('Нет трека — найди и нажми «▶ Сейчас»');
+      return;
+    }
+    try {
+      if (crossfadeState) {
+        await safePlay(crossfadeState.cur.audio);
+        await safePlay(crossfadeState.nxt.audio);
+      } else {
+        await safePlay(engines[activeKey].audio);
+      }
+      if (waitResumeResolver) {
+        const r = waitResumeResolver;
+        waitResumeResolver = null;
+        r();
+      }
+      updateUI();
+      updateMediaSession();
+    } catch (e) {
+      setStatus('Ошибка воспроизведения: ' + e.message);
+    }
+  }
+
+  function pausePlayback() {
+    userPaused = true;
+    if (!currentTrack && !crossfadeState) return;
+    const keys = new Set([activeKey]);
+    if (crossfadeState) {
+      keys.add(crossfadeState.curKey);
+      keys.add(crossfadeState.nxtKey);
+    }
+    keys.forEach(k => {
+      const a = engines[k] && engines[k].audio;
+      if (a && !a.paused) a.pause();
+    });
+    updateCrossfade();
+    updateUI();
+    updateMediaSession();
+  }
+
+  async function togglePlayPause() {
+    if (!currentTrack) {
+      if (upNext.length) await goNext(false);
+      else setStatus('Нет трека — найди и нажми «▶ Сейчас»');
+      return;
+    }
+    const a = engines[activeKey].audio;
+    const anyPaused = a.paused || (crossfadeState && crossfadeState.cur.audio.paused);
+    if (anyPaused) await resumePlayback();
+    else pausePlayback();
+  }
+
+  function seekBy(delta) {
+    if (!currentTrack) return;
+    const a = engines[activeKey].audio;
+    const dur = getEffectiveDuration(currentTrack, a);
+    if (!dur) return;
+    const target = Math.max(0, Math.min(dur, a.currentTime + delta));
+    setAudioPosition(target);
+  }
+
+  function setAudioPosition(target) {
+    if (!currentTrack) return;
+    const a = engines[activeKey].audio;
+    const dur = getEffectiveDuration(currentTrack, a);
+    const clamped = Math.max(0, Math.min(dur || target, target));
+    const wasPlaying = !a.paused;
+
+    let ok = false;
+    try {
+      if (isFinite(a.duration) && a.duration > 0) {
+        a.currentTime = Math.max(0, Math.min(a.duration, clamped));
+        ok = true;
+      } else {
+        const sk = a.seekable;
+        if (sk && sk.length > 0) {
+          const end = sk.end(sk.length - 1);
+          if (isFinite(end) && end >= clamped - 1) {
+            a.currentTime = Math.max(0, Math.min(end, clamped));
+            ok = true;
+          }
+        }
+      }
+    } catch (_) {}
+
+    if (!ok) {
+      setStatus('Переключение на полный файл для перемотки...');
+      a.src = cacheAudioUrlFor(currentTrack);
+      a.load();
+      const onMeta = () => {
+        a.removeEventListener('loadedmetadata', onMeta);
+        try { a.currentTime = clamped; } catch (_) {}
+        if (wasPlaying || !userPaused) safePlay(a).catch(() => {});
+      };
+      a.addEventListener('loadedmetadata', onMeta);
+    }
+    updateProgressUI();
+    updatePositionState();
+  }
+
+  function updatePositionState() {
+    if (!('mediaSession' in navigator) || !navigator.mediaSession.setPositionState) return;
+    if (!currentTrack) return;
+    const a = engines[activeKey].audio;
+    const dur = getEffectiveDuration(currentTrack, a);
+    if (!dur) return;
+    try {
+      navigator.mediaSession.setPositionState({
+        duration: dur,
+        playbackRate: 1,
+        position: Math.max(0, Math.min(dur, a.currentTime)),
+      });
+    } catch (_) {}
+  }
+
+  function updateMediaSession() {
+    if (!('mediaSession' in navigator)) return;
+    try {
+      const playing = !!(currentTrack && !engines[activeKey].audio.paused && !engines[activeKey].audio.ended);
+      navigator.mediaSession.playbackState = playing ? 'playing' : 'paused';
+      if (currentTrack) {
+        navigator.mediaSession.metadata = new MediaMetadata({
+          title: currentTrack.title,
+          artist: 'Pocket Auto-DJ',
+          album: 'Rutube',
+          artwork: [
+            { src: location.origin + '/icon.svg', sizes: '512x512', type: 'image/svg+xml' }
+          ],
+        });
+      } else {
+        navigator.mediaSession.metadata = null;
+      }
+      updatePositionState();
+    } catch (_) {}
+  }
+
+  function setupMediaSession() {
+    if (!('mediaSession' in navigator)) return;
+    try {
+      navigator.mediaSession.setActionHandler('play', async () => { await resumePlayback(); });
+      navigator.mediaSession.setActionHandler('pause', () => { pausePlayback(); });
+      navigator.mediaSession.setActionHandler('previoustrack', () => { goPrev(); });
+      navigator.mediaSession.setActionHandler('nexttrack', () => { goNext(false); });
+      navigator.mediaSession.setActionHandler('seekto', (details) => {
+        if (details.seekTime != null && currentTrack) {
+          setAudioPosition(details.seekTime);
+        }
+      });
+      navigator.mediaSession.setActionHandler('seekbackward', (d) => seekBy(-(d.seekOffset || 10)));
+      navigator.mediaSession.setActionHandler('seekforward', (d) => seekBy(d.seekOffset || 10));
+    } catch (e) {
+      console.warn('mediaSession setup', e);
+    }
+  }
+
+  function attemptAutoResume() {
+    if (resumeAttempts > 5) return;
+    resumeAttempts++;
+    setTimeout(async () => {
+      if (userPaused || !currentTrack) return;
+      const a = engines[activeKey].audio;
+      if (a.paused && !a.ended) {
+        try { await a.play(); } catch (_) {}
+      }
+    }, 150 * resumeAttempts);
+  }
+
+  function bindEngineEvents(key) {
+    const e = engines[key];
+    const a = e.audio;
+
+    a.addEventListener('timeupdate', () => {
+      if (key !== activeKey) return;
+
+      updateProgressUI();
+      updatePositionState();
+      updateCrossfade();
+      if (busy || isCrossfading) updatePrepProgress();
+
+      if (
+        !busy && !isCrossfading &&
+        currentTrack &&
+        !userPaused &&
+        !a.paused && !a.ended &&
+        upNext.length
+      ) {
+        const dur = getEffectiveDuration(currentTrack, a);
+        if (dur > 0) {
+          const remain = dur - a.currentTime;
+          const lead = getLeadSec();
+          // Запас +2.5 сек на выравнивание по доле/биту
+          const triggerLead = lead + 2.5;
+          const trackId = currentTrack.video_id;
+          if (remain <= triggerLead && remain > 0.3 && a.currentTime > 0.5 && autoTriggeredForId !== trackId) {
+            autoTriggeredForId = trackId;
+            goNext(true);
+          }
+        }
+      }
+    });
+
+    a.addEventListener('loadedmetadata', () => {
+      if (key === activeKey) updateProgressUI();
+    });
+
+    a.addEventListener('durationchange', () => {
+      if (key === activeKey) updateProgressUI();
+    });
+
+    a.addEventListener('seeked', () => {
+      if (key === activeKey) updateProgressUI();
+    });
+
+    a.addEventListener('play', () => {
+      resumeAttempts = 0;
+      if (key === activeKey) {
+        updateUI();
+        updateMediaSession();
+      }
+    });
+
+    a.addEventListener('pause', () => {
+      if (key !== activeKey) return;
+      updateUI();
+      updateMediaSession();
+      if (!userPaused && !busy && !isCrossfading && !a.ended && document.hidden) {
+        attemptAutoResume();
+      }
+    });
+
+    a.addEventListener('ended', () => {
+      if (key !== activeKey) return;
+      if (upNext.length && !busy && !isCrossfading && !userPaused) {
+        goNext(true);
+      } else {
+        updateUI();
+        updateMediaSession();
+      }
+    });
+
+    a.addEventListener('error', () => {
+      if (!a.getAttribute('src')) return;
+      if (key === activeKey) {
+        setStatus('Ошибка аудио: не удалось воспроизвести файл');
+        updateUI();
+      }
+    });
+  }
+
+  playPauseBtn.addEventListener('click', () => { togglePlayPause(); });
+  prevBtn.addEventListener('click', () => { goPrev(); });
+  nextBtn.addEventListener('click', () => { goNext(false); });
+  cancelPrepBtn.addEventListener('click', () => { cancelTransition(); });
+
+  volumeSlider.addEventListener('input', () => {
+    masterVolume = clamp01(parseFloat(volumeSlider.value) || 0);
+    if (crossfadeState) {
+      updateCrossfade();
+    } else {
+      const e = engines[activeKey];
+      if (e && e.audio) e.audio.volume = masterVolume;
+    }
+  });
+
+  progressBar.addEventListener('pointerdown', () => { seeking = true; });
+  progressBar.addEventListener('touchstart', () => { seeking = true; }, { passive: true });
+
+  progressBar.addEventListener('input', () => {
+    const a = engines[activeKey].audio;
+    const dur = getEffectiveDuration(currentTrack, a);
+    const val = parseFloat(progressBar.value) / 1000;
+    if (dur) timeCurrent.textContent = formatTime(val * dur);
+  });
+
+  function commitSeek() {
+    seeking = false;
+    if (!currentTrack) return;
+    const a = engines[activeKey].audio;
+    const dur = getEffectiveDuration(currentTrack, a);
+    if (!dur) return;
+    const val = parseFloat(progressBar.value) / 1000;
+    setAudioPosition(val * dur);
+  }
+
+  progressBar.addEventListener('change', commitSeek);
+  progressBar.addEventListener('pointerup', () => { if (seeking) commitSeek(); });
+  progressBar.addEventListener('touchend', () => { if (seeking) commitSeek(); });
+
+  searchInput.addEventListener('input', () => {
+    clearSearchBtn.style.display = searchInput.value ? 'inline-flex' : 'none';
+  });
+
+  clearSearchBtn.addEventListener('click', () => {
+    searchInput.value = '';
+    clearSearchBtn.style.display = 'none';
+    searchInput.focus();
+  });
+
+  searchInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      searchBtn.click();
+    }
+  });
+
+  searchBtn.addEventListener('click', async () => {
+    const q = searchInput.value.trim();
+    if (!q) {
+      setStatus('Введите название трека');
+      return;
+    }
+
+    searchBtn.disabled = true;
+    setStatus('Ищем на Rutube: ' + q + ' ...');
+    searchResults.innerHTML = '';
+    searchActionButtons = [];
+
+    try {
+      const res = await fetchWithTimeout('/search', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ query: q, limit: 8 }),
+      }, 25000);
+
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+      if (!data.length) {
+        setStatus('Ничего не найдено. Попробуй другой запрос.');
+        return;
+      }
+
+      const locked = busy || isCrossfading;
+
+      data.forEach(t => {
+        const el = document.createElement('div');
+        el.className = 'item';
+
+        const title = document.createElement('div');
+        title.className = 'title';
+        title.textContent = t.title;
+
+        const actions = document.createElement('div');
+        actions.className = 'item-actions';
+
+        const playBtn = document.createElement('button');
+        playBtn.className = 'ghost';
+        playBtn.type = 'button';
+        playBtn.textContent = '▶ Сейчас';
+        playBtn.disabled = locked;
+        playBtn.onclick = () => {
+          if (busy || isCrossfading) {
+            setStatus('Идёт переход/загрузка, подожди...');
+            return;
+          }
+          playNow(t);
+        };
+
+        const qBtn = document.createElement('button');
+        qBtn.className = 'ghost';
+        qBtn.type = 'button';
+        qBtn.textContent = '+ В очередь';
+        qBtn.disabled = locked;
+        qBtn.onclick = () => {
+          if (busy || isCrossfading) {
+            setStatus('Идёт переход/загрузка, подожди...');
+            return;
+          }
+          if (upNext.length >= MAX_UPNEXT) {
+            setStatus('Очередь заполнена (макс. 7 треков)');
+            return;
+          }
+          upNext.push(t);
+          renderQueue();
+          updateUI();
+          requestPrecache();
+          scheduleBpmPrefetch();
+          setStatus('В очередь: ' + t.title);
+        };
+
+        searchActionButtons.push(playBtn, qBtn);
+
+        actions.appendChild(playBtn);
+        actions.appendChild(qBtn);
+        el.appendChild(title);
+        el.appendChild(actions);
+        searchResults.appendChild(el);
+      });
+
+      setStatus('Найдено: ' + data.length + '. Нажми «▶ Сейчас» или добавь в очередь.');
+    } catch (e) {
+      console.error(e);
+      if (e.name === 'AbortError') {
+        setStatus('Таймаут поиска. Проверь интернет.');
+      } else {
+        setStatus('Ошибка поиска: ' + e.message);
+      }
+    } finally {
+      searchBtn.disabled = false;
+      updateUI();
+    }
+  });
+
+  clearQueueBtn.addEventListener('click', () => {
+    if (busy || isCrossfading) return;
+    upNext.length = 0;
+    renderQueue();
+    updateUI();
+  });
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+      if (currentTrack && !userPaused && !busy && !isCrossfading) {
+        const a = engines[activeKey].audio;
+        if (a.paused && !a.ended) a.play().catch(() => {});
+        updateMediaSession();
+      }
+    } else {
+      resumeAttempts = 0;
+      updateUI();
+      updateProgressUI();
+      updateMediaSession();
+      if (currentTrack && !userPaused && !busy && !isCrossfading) {
+        const a = engines[activeKey].audio;
+        if (a.paused && !a.ended) a.play().catch(() => {});
+      }
+      pollProgress();
+    }
+  });
+
+  window.addEventListener('focus', () => {
+    if (!document.hidden) {
+      updateUI();
+      updateProgressUI();
+      updateMediaSession();
+    }
+  });
+
+  window.addEventListener('pageshow', () => {
+    updateUI();
+    updateProgressUI();
+    updateMediaSession();
+  });
+
+  let polling = false;
+  async function pollProgress() {
+    if (polling) return;
+    const ids = new Set();
+    if (currentTrack) ids.add(String(currentTrack.video_id));
+    if (pendingTarget && pendingTarget.track) ids.add(String(pendingTarget.track.video_id));
+    upNext.forEach(t => ids.add(String(t.video_id)));
+
+    if (!ids.size) {
+      updatePrepProgress();
+      return;
+    }
+
+    polling = true;
+    try {
+      const res = await fetchWithTimeout(
+        '/progress?ids=' + encodeURIComponent([...ids].join(',')),
+        {},
+        3000
+      );
+      if (res.ok) {
+        const data = await res.json();
+        Object.assign(statuses, data);
+        updateQueueProgress();
+        updatePrepProgress();
+        scheduleBpmPrefetch();
+      }
+    } catch (_) {
+    } finally {
+      polling = false;
+    }
+  }
+
+  setInterval(pollProgress, 500);
+
+  setInterval(() => {
+    updateCrossfade();
+    if (busy || isCrossfading) updatePrepProgress();
+
+    if (!currentTrack || busy || isCrossfading || userPaused) return;
+    const e = engines[activeKey];
+    const a = e.audio;
+
+    if (!a.paused && !a.ended && upNext.length) {
+      const dur = getEffectiveDuration(currentTrack, a);
+      if (dur > 0) {
+        const remain = dur - a.currentTime;
+        const lead = getLeadSec();
+        const triggerLead = lead + 2.5;
+        const trackId = currentTrack.video_id;
+        if (remain <= triggerLead && remain > 0.3 && a.currentTime > 0.5 && autoTriggeredForId !== trackId) {
+          autoTriggeredForId = trackId;
+          goNext(true);
+        }
+      }
+    }
+
+    updateProgressUI();
+    updatePositionState();
+  }, 250);
+
+  bindEngineEvents('A');
+  bindEngineEvents('B');
+  setupMediaSession();
+  renderQueue();
+  updateUI();
+  requestPrecache();
+  scheduleBpmPrefetch();
+  pollProgress();
+  setStatus('Готов. Найди трек (Enter или «Найти»), затем «▶ Сейчас» или добавь в очередь.');
+</script>
+</body>
+</html>

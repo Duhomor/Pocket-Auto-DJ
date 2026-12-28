@@ -1,0 +1,92 @@
+name: Build APK
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install system deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential ccache git libffi-dev libssl-dev \
+            autoconf libtool pkg-config zlib1g-dev \
+            libncurses5-dev libncursesw5-dev cmake libltdl-dev libsqlite3-dev \
+            unzip zip wget
+
+      - name: Install Buildozer
+        run: |
+          pip install --upgrade pip
+          pip install "cython<3" buildozer
+
+      - name: Cache buildozer
+        uses: actions/cache@v4
+        with:
+          path: ~/.buildozer
+          key: buildozer-${{ runner.os }}-${{ hashFiles('buildozer.spec') }}
+
+      - name: Build static ffmpeg for Android arm64
+        run: |
+          set -e
+          NDK_VER=r25b
+          NDK_DIR=$HOME/android-ndk-$NDK_VER
+          if [ ! -d "$NDK_DIR" ]; then
+            wget -q https://dl.google.com/android/repository/android-ndk-${NDK_VER}-linux.zip
+            unzip -q android-ndk-${NDK_VER}-linux.zip -d $HOME
+          fi
+
+          TC=$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64
+          CC=$TC/bin/aarch64-linux-android21-clang
+          export PATH=$TC/bin:$PATH
+
+          wget -q https://ffmpeg.org/releases/ffmpeg-6.1.1.tar.xz
+          tar -xf ffmpeg-6.1.1.tar.xz
+          cd ffmpeg-6.1.1
+
+          ./configure \
+            --target-os=android --arch=aarch64 --cc=$CC \
+            --disable-ffplay --disable-ffprobe --disable-doc \
+            --disable-everything --enable-ffmpeg \
+            --enable-protocol=file,http,https,tcp,tls \
+            --enable-demuxer=mov,matroska,mp3,aac,hls,dash,flv,avi,mpegts,wav,ogg \
+            --enable-decoder=aac,mp3,opus,vorbis,flac,pcm_s16le,pcm_s16be,h264,av1,vp9 \
+            --enable-parser=aac,h264,vp9,mpeg4video \
+            --enable-muxer=mp4,ipod,adts,mp3,wav \
+            --enable-bsf=aac_adtstoasc,h264_mp4toannexb \
+            --enable-encoder=aac \
+            --extra-cflags="-O2 -fPIE" --extra-ldflags="-pie" \
+            --disable-shared --enable-static
+
+          make -j$(nproc) ffmpeg
+          cp ffmpeg ../ffmpeg.bin
+          chmod +x ../ffmpeg.bin
+
+      - name: Build APK with Buildozer
+        run: |
+          yes | buildozer android debug
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: pocket-auto-dj-apk
+          path: bin/*.apk

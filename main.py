@@ -1,0 +1,880 @@
+import json
+import os
+import queue
+import re
+import shutil
+import socket
+import subprocess
+import threading
+import time
+import traceback
+import urllib.parse
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import yt_dlp
+
+socket.setdefaulttimeout(20)
+
+PORT = 8000
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+CACHE_DIR = os.path.join(BASE_DIR, "cache")
+os.makedirs(CACHE_DIR, exist_ok=True)
+
+MAX_CACHE_FILES = 30
+MAX_CACHE_BYTES = 300 * 1024 * 1024
+MIN_DELETE_AGE_SEC = 1800
+
+UA = "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120.0 Mobile Safari/537.36"
+FFMPEG_BIN = shutil.which("ffmpeg")
+if not FFMPEG_BIN:
+    for _cand in ("ffmpeg.bin", "ffmpeg"):
+        _p = os.path.join(BASE_DIR, _cand)
+        if os.path.exists(_p):
+            try:
+                os.chmod(_p, 0o755)
+            except OSError:
+                pass
+            FFMPEG_BIN = _p
+            break
+HAS_FFMPEG = FFMPEG_BIN is not None
+
+MIME = {
+    "m4a": "audio/mp4",
+    "mp3": "audio/mpeg",
+    "mp4": "audio/mp4",
+    "webm": "audio/webm",
+    "ogg": "audio/ogg",
+}
+
+CACHE_GUARD = threading.RLock()
+PROGRESS = {}
+PROGRESS_LOCK = threading.Lock()
+
+PRECACHE_QUEUE = queue.Queue()
+PRECACHE_PENDING = set()
+PRECACHE_LOCK = threading.Lock()
+PRECACHE_WORKERS = 2
+
+JOBS = {}
+JOBS_LOCK = threading.RLock()
+
+
+class MediaJob:
+    def __init__(self, video_id):
+        self.video_id = str(video_id)
+        self.cond = threading.Condition(JOBS_LOCK)
+        self.frag_path = os.path.join(CACHE_DIR, f"{self.video_id}.frag.m4a")
+        self.final_path = os.path.join(CACHE_DIR, f"{self.video_id}.m4a")
+        self.status = "pending"
+        self.percent = 0
+        self.error = None
+        self.done = False
+        self.process = None
+        self.duration = 0
+
+
+def set_progress(video_id, status, percent=0, message=""):
+    with PROGRESS_LOCK:
+        PROGRESS[str(video_id)] = {
+            "status": status,
+            "percent": max(0, min(100, int(percent))),
+            "message": message,
+            "ts": time.time(),
+        }
+
+
+def get_progress(video_id):
+    with PROGRESS_LOCK:
+        st = PROGRESS.get(str(video_id))
+        return dict(st) if st else None
+
+
+def safe_remove(path):
+    try:
+        if path and os.path.exists(path):
+            os.remove(path)
+    except OSError:
+        pass
+
+
+def touch_file(path):
+    try:
+        os.utime(path, None)
+    except OSError:
+        pass
+
+
+def find_cached(video_id):
+    for ext, mime in MIME.items():
+        path = os.path.join(CACHE_DIR, f"{video_id}.{ext}")
+        if os.path.exists(path) and os.path.getsize(path) > 10000:
+            return path, mime
+    return None, None
+
+
+def list_cache_files():
+    files = []
+    if not os.path.isdir(CACHE_DIR):
+        return files
+    for name in os.listdir(CACHE_DIR):
+        ext = name.rsplit(".", 1)[-1].lower()
+        if ext not in MIME:
+            continue
+        p = os.path.join(CACHE_DIR, name)
+        try:
+            st = os.stat(p)
+            files.append((st.st_mtime, st.st_size, p))
+        except OSError:
+            pass
+    return files
+
+
+def cleanup_cache(exclude_path=None):
+    now = time.time()
+    protected = set()
+
+    with PROGRESS_LOCK:
+        for vid, st in PROGRESS.items():
+            if st.get("status") in ("queued", "downloading"):
+                protected.add(vid)
+
+    with PRECACHE_LOCK:
+        protected.update(PRECACHE_PENDING)
+
+    with CACHE_GUARD:
+        files = list_cache_files()
+        total = sum(size for _, size, _ in files)
+        count = len(files)
+        files.sort(key=lambda x: x[0])
+
+        for mtime, size, path in files:
+            if count <= MAX_CACHE_FILES and total <= MAX_CACHE_BYTES:
+                break
+            if exclude_path and os.path.abspath(path) == os.path.abspath(exclude_path):
+                continue
+            if now - mtime < MIN_DELETE_AGE_SEC:
+                continue
+            vid = os.path.splitext(os.path.basename(path))[0]
+            if vid in protected:
+                continue
+            try:
+                os.remove(path)
+                print(f"[CACHE] удалён {os.path.basename(path)}", flush=True)
+                count -= 1
+                total -= size
+            except OSError:
+                pass
+
+
+def search_tracks(query, limit=8):
+    limit = max(1, min(20, int(limit)))
+    url = (
+        "https://rutube.ru/api/search/video/"
+        f"?query={urllib.parse.quote(query)}&limit={limit}"
+    )
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": UA,
+            "Accept": "application/json",
+            "Referer": "https://rutube.ru/",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+
+    results = data.get("results") or data.get("video") or []
+    out = []
+    for v in results:
+        vid = v.get("id")
+        if not vid:
+            continue
+        out.append({
+            "video_id": str(vid),
+            "title": (v.get("title") or "Unknown").strip(),
+            "duration": v.get("duration"),
+        })
+        if len(out) >= limit:
+            break
+    return out
+
+
+def resolve_media_info(video_id):
+    opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "skip_download": True,
+        "noplaylist": True,
+        "nocheckcertificate": True,
+        "socket_timeout": 20,
+        "retries": 2,
+        "http_headers": {
+            "User-Agent": UA,
+            "Referer": "https://rutube.ru/",
+        },
+    }
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(
+            f"https://rutube.ru/video/{video_id}/", download=False
+        )
+
+    if not info:
+        return None
+
+    formats = info.get("formats") or []
+    candidates = []
+
+    for f in formats:
+        if not f.get("url"):
+            continue
+        if f.get("acodec") == "none":
+            continue
+        vcodec = f.get("vcodec") or "none"
+        is_audio_only = (vcodec == "none")
+        height = f.get("height") or 9999
+        filesize = f.get("filesize") or f.get("filesize_approx") or 0
+        candidates.append({
+            "url": f["url"],
+            "protocol": f.get("protocol") or "",
+            "acodec": (f.get("acodec") or "").lower(),
+            "vcodec": vcodec,
+            "ext": f.get("ext") or "mp4",
+            "height": height,
+            "filesize": filesize,
+            "tbr": f.get("tbr") or 0,
+            "is_audio_only": is_audio_only,
+        })
+
+    if not candidates and info.get("url"):
+        candidates.append({
+            "url": info["url"],
+            "protocol": info.get("protocol") or "",
+            "acodec": (info.get("acodec") or "").lower(),
+            "vcodec": info.get("vcodec") or "none",
+            "ext": info.get("ext") or "mp4",
+            "height": info.get("height") or 9999,
+            "filesize": info.get("filesize") or 0,
+            "tbr": info.get("tbr") or 0,
+            "is_audio_only": (info.get("vcodec") == "none"),
+        })
+
+    if not candidates:
+        return None
+
+    def sort_key(c):
+        fs = c["filesize"] if c["filesize"] else 10 ** 12
+        return (0 if c["is_audio_only"] else 1, c["height"], fs, c["tbr"])
+
+    candidates.sort(key=sort_key)
+    chosen = candidates[0]
+    chosen["duration"] = info.get("duration") or 0
+    return chosen
+
+
+def run_ffmpeg(job, info, copy_audio=True):
+    url = info["url"]
+    acodec = info.get("acodec") or ""
+
+    if copy_audio and ("aac" in acodec or "mp4a" in acodec):
+        audio_args = ["-c:a", "copy"]
+    else:
+        audio_args = ["-c:a", "aac", "-b:a", "128k", "-ac", "2", "-ar", "44100"]
+
+    safe_remove(job.frag_path)
+
+    cmd = [
+        (FFMPEG_BIN or "ffmpeg"), "-hide_banner", "-loglevel", "error", "-nostats",
+        "-progress", "pipe:2",
+        "-user_agent", UA,
+        "-referer", "https://rutube.ru/",
+        "-headers", "Origin: https://rutube.ru\r\n",
+        "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "2",
+        "-rw_timeout", "20000000",
+        "-i", url,
+        "-vn", "-sn", "-dn",
+        *audio_args,
+        "-movflags", "frag_keyframe+empty_moov+default_base_moof",
+        "-frag_duration", "500000",
+        "-flush_packets", "1",
+        "-f", "mp4", "-y", job.frag_path,
+    ]
+
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+        bufsize=1,
+    )
+    job.process = proc
+
+    err_lines = []
+    duration = info.get("duration") or 0
+    with JOBS_LOCK:
+        job.status = "downloading"
+        job.percent = 0
+    set_progress(job.video_id, "downloading", 0)
+    with job.cond:
+        job.cond.notify_all()
+
+    try:
+        for line in proc.stderr:
+            line = line.strip()
+            if not line:
+                continue
+            if "=" in line:
+                k, v = line.split("=", 1)
+                if k in ("out_time_us", "out_time_ms"):
+                    try:
+                        us = int(v)
+                        sec = us / 1_000_000.0
+                        if duration > 0:
+                            pct = min(98, max(0, int(sec / duration * 100)))
+                            if pct > job.percent:
+                                job.percent = pct
+                                set_progress(job.video_id, "downloading", pct)
+                                with job.cond:
+                                    job.cond.notify_all()
+                    except ValueError:
+                        pass
+            else:
+                err_lines.append(line)
+                if len(err_lines) > 30:
+                    err_lines.pop(0)
+    finally:
+        rc = proc.wait()
+        job.process = None
+
+    if rc != 0 or not os.path.exists(job.frag_path) or os.path.getsize(job.frag_path) < 2000:
+        msg = " | ".join(err_lines[-5:]) if err_lines else f"ffmpeg rc={rc}"
+        raise RuntimeError(msg)
+
+
+def run_job(job):
+    video_id = job.video_id
+    try:
+        set_progress(video_id, "queued", 0)
+        with JOBS_LOCK:
+            job.status = "resolving"
+
+        info = resolve_media_info(video_id)
+        if not info:
+            raise RuntimeError("Не удалось получить ссылку на Rutube")
+
+        job.duration = info.get("duration") or 0
+
+        try:
+            run_ffmpeg(job, info, copy_audio=True)
+        except Exception as e1:
+            print(f"[JOB] copy failed {video_id}: {e1}", flush=True)
+            run_ffmpeg(job, info, copy_audio=False)
+
+        final_path = os.path.join(CACHE_DIR, f"{video_id}.m4a")
+        tmp_final = final_path + ".remux.m4a"
+        remux_ok = False
+        try:
+            remux_cmd = [
+                (FFMPEG_BIN or "ffmpeg"), "-hide_banner", "-loglevel", "error", "-y",
+                "-i", job.frag_path,
+                "-c", "copy",
+                "-movflags", "+faststart",
+                tmp_final,
+            ]
+            r = subprocess.run(
+                remux_cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=60,
+            )
+            if r.returncode == 0 and os.path.exists(tmp_final) and os.path.getsize(tmp_final) > 2000:
+                os.replace(tmp_final, final_path)
+                remux_ok = True
+            else:
+                raise RuntimeError("remux failed")
+        except Exception as e:
+            print(f"[JOB] remux failed {video_id}: {e}", flush=True)
+            safe_remove(tmp_final)
+            try:
+                shutil.copyfile(job.frag_path, final_path)
+            except Exception as e2:
+                raise RuntimeError(f"remux and copy failed: {e2}")
+
+        if os.path.exists(job.frag_path):
+            threading.Timer(120, lambda p=job.frag_path: safe_remove(p)).start()
+
+        job.final_path = final_path
+        with JOBS_LOCK:
+            job.status = "done"
+            job.percent = 100
+            job.done = True
+            job.error = None
+            job.cond.notify_all()
+        set_progress(video_id, "done", 100)
+        print(f"[JOB] готово {video_id}: {final_path} ({os.path.getsize(final_path)} байт)", flush=True)
+    except Exception as e:
+        traceback.print_exc()
+        with JOBS_LOCK:
+            job.status = "error"
+            job.error = str(e)
+            job.done = True
+            job.cond.notify_all()
+        set_progress(video_id, "error", 0, str(e))
+        safe_remove(job.frag_path)
+
+
+def get_or_start_job(video_id):
+    video_id = str(video_id)
+    with JOBS_LOCK:
+        job = JOBS.get(video_id)
+        if job and job.done and job.error:
+            JOBS.pop(video_id, None)
+            job = None
+        if job:
+            return job
+        job = MediaJob(video_id)
+        JOBS[video_id] = job
+
+    t = threading.Thread(target=run_job, args=(job,), daemon=True)
+    t.start()
+    return job
+
+
+def ensure_cached(video_id):
+    video_id = str(video_id)
+    fp, mime = find_cached(video_id)
+    if fp:
+        touch_file(fp)
+        st = get_progress(video_id)
+        if not st or st.get("status") != "downloading":
+            set_progress(video_id, "done", 100)
+        return fp, mime
+
+    job = get_or_start_job(video_id)
+    with job.cond:
+        while not job.done:
+            job.cond.wait(timeout=0.5)
+
+    fp, mime = find_cached(video_id)
+    if fp:
+        touch_file(fp)
+        set_progress(video_id, "done", 100)
+        cleanup_cache(exclude_path=fp)
+        return fp, mime
+
+    raise RuntimeError(job.error or "Не удалось получить аудио")
+
+
+def precache_ids(ids):
+    seen = set()
+    for raw in ids:
+        vid = str(raw).strip()
+        if not vid or vid in seen or not re.match(r"^[A-Za-z0-9_-]+$", vid):
+            continue
+        seen.add(vid)
+
+        fp, _ = find_cached(vid)
+        if fp:
+            touch_file(fp)
+            set_progress(vid, "done", 100)
+            continue
+
+        st = get_progress(vid)
+        if st and st.get("status") in ("queued", "downloading"):
+            continue
+
+        with PRECACHE_LOCK:
+            if vid in PRECACHE_PENDING:
+                continue
+            PRECACHE_PENDING.add(vid)
+
+        set_progress(vid, "queued", 0)
+        PRECACHE_QUEUE.put(vid)
+
+
+def precache_worker():
+    while True:
+        vid = PRECACHE_QUEUE.get()
+        try:
+            ensure_cached(vid)
+        except Exception as e:
+            print(f"[PRECACHE] ошибка {vid}: {e}", flush=True)
+        finally:
+            with PRECACHE_LOCK:
+                PRECACHE_PENDING.discard(vid)
+            PRECACHE_QUEUE.task_done()
+
+
+
+def acquire_wakelock():
+    try:
+        from jnius import autoclass
+        PythonActivity = autoclass("org.kivy.android.PythonActivity")
+        activity = PythonActivity.mActivity
+        if activity is None:
+            return None
+        Context = autoclass("android.content.Context")
+        PowerManager = autoclass("android.os.PowerManager")
+        pm = activity.getSystemService(Context.POWER_SERVICE)
+        wl = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "PocketAutoDJ::AudioLock")
+        wl.setReferenceCounted(False)
+        wl.acquire()
+        print("[POWER] WakeLock acquired", flush=True)
+        return wl
+    except Exception as e:
+        print("[POWER] WakeLock unavailable:", e, flush=True)
+        return None
+
+
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt, *args):
+        print("[HTTP]", fmt % args, flush=True)
+
+    def send_cors(self):
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Headers", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+
+    def send_json(self, code, obj):
+        data = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_cors()
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_OPTIONS(self):
+        self.send_response(204)
+        self.send_cors()
+        self.end_headers()
+
+    def serve_file(self, path, mime):
+        try:
+            f = open(path, "rb")
+        except OSError:
+            self.send_error(404, "file not found")
+            return
+
+        with f:
+            size = os.fstat(f.fileno()).st_size
+            start = 0
+            end = size - 1
+            status = 200
+
+            rng = self.headers.get("Range")
+            if rng:
+                m = re.match(r"bytes=(\d*)-(\d*)", rng)
+                if m:
+                    if m.group(1):
+                        start = int(m.group(1))
+                    if m.group(2):
+                        end = int(m.group(2))
+                    if start >= size:
+                        self.send_response(416)
+                        self.send_header("Content-Range", f"bytes */{size}")
+                        self.end_headers()
+                        return
+                    status = 206
+
+            length = end - start + 1
+            self.send_response(status)
+            self.send_cors()
+            self.send_header("Content-Type", mime)
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Content-Length", str(length))
+            if status == 206:
+                self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+            self.end_headers()
+
+            f.seek(start)
+            remaining = length
+            while remaining > 0:
+                chunk = f.read(min(65536, remaining))
+                if not chunk:
+                    break
+                try:
+                    self.wfile.write(chunk)
+                except (BrokenPipeError, ConnectionResetError):
+                    break
+                remaining -= len(chunk)
+
+    def serve_progressive(self, job):
+        frag = job.frag_path
+        try:
+            f = open(frag, "rb", buffering=0)
+        except FileNotFoundError:
+            fp, mime = find_cached(job.video_id)
+            if fp:
+                touch_file(fp)
+                self.serve_file(fp, mime)
+                return
+            self.send_error(404, "audio not ready")
+            return
+
+        self.close_connection = True
+        self.send_response(200)
+        self.send_cors()
+        self.send_header("Content-Type", "audio/mp4")
+        self.send_header("Transfer-Encoding", "chunked")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Accept-Ranges", "none")
+        self.send_header("Connection", "close")
+        self.end_headers()
+
+        pos = 0
+        try:
+            while True:
+                try:
+                    size = os.fstat(f.fileno()).st_size
+                except OSError:
+                    break
+
+                if pos < size:
+                    f.seek(pos)
+                    while pos < size:
+                        chunk = f.read(min(65536, size - pos))
+                        if not chunk:
+                            break
+                        frame = f"{len(chunk):X}\r\n".encode() + chunk + b"\r\n"
+                        self.wfile.write(frame)
+                        self.wfile.flush()
+                        pos += len(chunk)
+                    try:
+                        size = os.fstat(f.fileno()).st_size
+                    except OSError:
+                        break
+
+                with JOBS_LOCK:
+                    done = job.done
+                    err = job.error
+
+                if err and pos >= size:
+                    break
+                if done and pos >= size:
+                    break
+
+                time.sleep(0.05)
+
+            try:
+                self.wfile.write(b"0\r\n\r\n")
+                self.wfile.flush()
+            except Exception:
+                pass
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        finally:
+            try:
+                f.close()
+            except Exception:
+                pass
+
+    def do_GET(self):
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+
+        if path == "/ping":
+            self.send_json(200, {"ok": True})
+            return
+
+        if path == "/icon.svg":
+            svg = (
+                '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">'
+                '<rect width="512" height="512" rx="96" fill="#121821"/>'
+                '<text x="256" y="330" font-size="260" text-anchor="middle">🎧</text>'
+                '</svg>'
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_cors()
+            self.send_header("Content-Type", "image/svg+xml")
+            self.send_header("Content-Length", str(len(svg)))
+            self.end_headers()
+            self.wfile.write(svg)
+            return
+
+        if path in ("/", "/index.html"):
+            fp = os.path.join(BASE_DIR, "index.html")
+            if not os.path.exists(fp):
+                self.send_error(404, "index.html not found")
+                return
+            with open(fp, "rb") as f:
+                data = f.read()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
+
+        if path == "/progress":
+            qs = urllib.parse.parse_qs(parsed.query)
+            ids_raw = qs.get("ids", [""])[0]
+            ids = [x.strip() for x in ids_raw.split(",") if x.strip()][:40]
+            out = {}
+            for vid in ids:
+                if not re.match(r"^[A-Za-z0-9_-]+$", vid):
+                    continue
+                fp, _ = find_cached(vid)
+                if fp:
+                    touch_file(fp)
+                    st = get_progress(vid)
+                    if not st or st.get("status") != "downloading":
+                        set_progress(vid, "done", 100)
+                        out[vid] = {"status": "done", "percent": 100}
+                    else:
+                        out[vid] = st
+                else:
+                    st = get_progress(vid)
+                    if st:
+                        out[vid] = {k: st[k] for k in ("status", "percent") if k in st}
+                    else:
+                        out[vid] = {"status": "idle", "percent": 0}
+            self.send_json(200, out)
+            return
+
+        m_cache = re.match(r"^/cache-audio/([A-Za-z0-9_-]+)", path)
+        if m_cache:
+            video_id = m_cache.group(1)
+            try:
+                fp, mime = ensure_cached(video_id)
+                touch_file(fp)
+            except Exception as e:
+                traceback.print_exc()
+                self.send_error(500, str(e))
+                return
+            self.serve_file(fp, mime)
+            return
+
+        m = re.match(r"^/stream/([A-Za-z0-9_-]+)", path)
+        if m:
+            video_id = m.group(1)
+
+            fp, mime = find_cached(video_id)
+            if fp:
+                touch_file(fp)
+                set_progress(video_id, "done", 100)
+                self.serve_file(fp, mime)
+                return
+
+            job = get_or_start_job(video_id)
+
+            deadline = time.time() + 30
+            while time.time() < deadline:
+                fp, mime = find_cached(video_id)
+                if fp:
+                    touch_file(fp)
+                    self.serve_file(fp, mime)
+                    return
+
+                with JOBS_LOCK:
+                    done = job.done
+                    err = job.error
+
+                if done:
+                    fp, mime = find_cached(video_id)
+                    if fp:
+                        touch_file(fp)
+                        self.serve_file(fp, mime)
+                        return
+                    break
+
+                if err:
+                    self.send_error(500, err)
+                    return
+
+                try:
+                    if os.path.exists(job.frag_path) and os.path.getsize(job.frag_path) >= 16384:
+                        break
+                except OSError:
+                    pass
+                time.sleep(0.05)
+
+            fp, mime = find_cached(video_id)
+            if fp:
+                touch_file(fp)
+                self.serve_file(fp, mime)
+                return
+
+            if job.error and not os.path.exists(job.frag_path):
+                self.send_error(500, job.error)
+                return
+
+            if not os.path.exists(job.frag_path):
+                self.send_error(504, "Таймаут ожидания аудио")
+                return
+
+            rng = self.headers.get("Range")
+            range_start = 0
+            if rng:
+                rm = re.match(r"bytes=(\d*)-", rng)
+                if rm and rm.group(1):
+                    range_start = int(rm.group(1))
+
+            if range_start > 0 and not job.done:
+                deadline2 = time.time() + 60
+                with job.cond:
+                    while not job.done and time.time() < deadline2:
+                        job.cond.wait(timeout=0.5)
+                fp, mime = find_cached(video_id)
+                if fp:
+                    touch_file(fp)
+                    self.serve_file(fp, mime)
+                    return
+
+            print(f"[STREAM] progressive {video_id}", flush=True)
+            self.serve_progressive(job)
+            return
+
+        self.send_error(404)
+
+    def do_POST(self):
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+        length = int(self.headers.get("Content-Length", "0"))
+        body = self.rfile.read(length) if length else b""
+
+        if path == "/search":
+            try:
+                payload = json.loads(body.decode("utf-8"))
+                query = payload.get("query", "").strip()
+                limit = int(payload.get("limit", 8))
+                print(f"[SEARCH] Rutube: {query!r}", flush=True)
+                tracks = search_tracks(query, limit)
+                print(f"[SEARCH] найдено: {len(tracks)}", flush=True)
+                self.send_json(200, tracks)
+            except Exception as e:
+                traceback.print_exc()
+                self.send_json(500, {"error": str(e)})
+            return
+
+        if path == "/precache":
+            try:
+                payload = json.loads(body.decode("utf-8")) if body else {}
+                ids = payload.get("ids") or []
+                if not isinstance(ids, list):
+                    ids = []
+                precache_ids(ids)
+                self.send_json(200, {"ok": True, "queued": len(ids)})
+            except Exception as e:
+                traceback.print_exc()
+                self.send_json(500, {"error": str(e)})
+            return
+
+        self.send_error(404)
+
+
+if __name__ == "__main__":
+    _wl = acquire_wakelock()
+    cleanup_cache()
+    for _ in range(PRECACHE_WORKERS):
+        threading.Thread(target=precache_worker, daemon=True).start()
+    print(f"Pocket Auto-DJ (Rutube) запущен: http://localhost:{PORT}", flush=True)
+    print(f"FFmpeg: {'да' if HAS_FFMPEG else 'нет'}, кэш: {CACHE_DIR}", flush=True)
+    Server(("0.0.0.0", PORT), Handler).serve_forever()
