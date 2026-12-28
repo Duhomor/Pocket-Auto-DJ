@@ -42,10 +42,12 @@ jobs:
       - name: Cache buildozer
         uses: actions/cache@v4
         with:
-          path: ~/.buildozer
+          path: |
+            ~/.buildozer
+            ~/.cache/pip
           key: buildozer-${{ runner.os }}-${{ hashFiles('buildozer.spec') }}
 
-      - name: Build static ffmpeg for Android arm64
+      - name: Build static mbedtls + ffmpeg for Android arm64
         run: |
           set -e
           NDK_VER=r25b
@@ -59,6 +61,14 @@ jobs:
           CC=$TC/bin/aarch64-linux-android21-clang
           export PATH=$TC/bin:$PATH
 
+          # 1. mbedtls (для HTTPS в ffmpeg)
+          wget -q https://github.com/Mbed-TLS/mbedtls/archive/refs/tags/v2.28.8.tar.gz -O mbedtls.tar.gz
+          tar -xzf mbedtls.tar.gz
+          cd mbedtls-2.28.8
+          make CC="$CC" AR="$TC/bin/llvm-ar" RANLIB="$TC/bin/llvm-ranlib" CFLAGS="-O2 -fPIC" -j$(nproc) lib
+          cd ..
+
+          # 2. Статический ffmpeg без --disable-everything
           wget -q https://ffmpeg.org/releases/ffmpeg-6.1.1.tar.xz
           tar -xf ffmpeg-6.1.1.tar.xz
           cd ffmpeg-6.1.1
@@ -70,20 +80,23 @@ jobs:
             --cc="$CC" \
             --ar="$TC/bin/llvm-ar" \
             --ranlib="$TC/bin/llvm-ranlib" \
+            --strip="$TC/bin/llvm-strip" \
+            --nm="$TC/bin/llvm-nm" \
             --sysroot="$TC/sysroot" \
             --cross-prefix="$TC/bin/aarch64-linux-android-" \
-            --disable-ffplay --disable-ffprobe --disable-doc \
-            --disable-everything --enable-ffmpeg \
-            --enable-protocol=file,http,https,tcp,tls \
-            --enable-demuxer=mov,matroska,mp3,aac,hls,dash,flv,avi,mpegts,wav,ogg \
-            --enable-decoder=aac,mp3,opus,vorbis,flac,pcm_s16le,pcm_s16be,h264,av1,vp9 \
-            --enable-parser=aac,h264,vp9,mpeg4video \
-            --enable-muxer=mp4,ipod,adts,mp3,wav \
-            --enable-bsf=aac_adtstoasc,h264_mp4toannexb \
-            --enable-encoder=aac \
-            --extra-cflags="-O2 -fPIE" \
-            --extra-ldflags="-pie" \
-            --disable-shared --enable-static
+            --pkg-config=/bin/false \
+            --enable-mbedtls \
+            --disable-doc \
+            --disable-ffplay \
+            --disable-ffprobe \
+            --disable-debug \
+            --disable-symver \
+            --disable-shared \
+            --enable-static \
+            --enable-small \
+            --disable-vulkan \
+            --extra-cflags="-O2 -fPIE -I$(pwd)/../mbedtls-2.28.8/include" \
+            --extra-ldflags="-pie -L$(pwd)/../mbedtls-2.28.8/library -lmbedtls -lmbedx509 -lmbedcrypto"
 
           make -j$(nproc) ffmpeg
           cp ffmpeg ../ffmpeg.bin
