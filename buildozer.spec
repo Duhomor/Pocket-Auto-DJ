@@ -9,6 +9,7 @@ version = 1.0
 requirements = python3, yt-dlp, certifi, pyjnius
 orientation = portrait
 fullscreen = 0
+p4a.port = 8000
 
 android.api = 28
 android.minapi = 21
