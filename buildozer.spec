@@ -20,6 +20,7 @@ android.accept_sdk_license = True
 android.permissions = INTERNET, ACCESS_NETWORK_STATE, WAKE_LOCK, FOREGROUND_SERVICE, POST_NOTIFICATIONS
 android.allow_backup = True
 android.url = http://127.0.0.1:8000
+android.skip_update = True
 
 p4a.bootstrap = webview
 
