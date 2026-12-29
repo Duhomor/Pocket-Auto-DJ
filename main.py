@@ -191,12 +191,10 @@ def base_yt_opts():
         },
         "extractor_args": {
             "youtube": {
-                # Клиенты без обязательного JS-challenge для WebView/APK
                 "player_client": ["android_vr", "ios", "tv_simply", "tv"],
             }
         },
     }
-    # Если в окружении есть прокси (на случай локального прокси INCY)
     proxy = os.environ.get("ALL_PROXY") or os.environ.get("HTTPS_PROXY") or os.environ.get("HTTP_PROXY")
     if proxy:
         opts["proxy"] = proxy
@@ -213,7 +211,6 @@ def extract_youtube_id(text):
 
 
 def search_tracks_invidious(query, limit=8):
-    """Поиск через публичные инстансы Invidious (без ключа API)."""
     instances = [
         "https://inv.nadeko.net",
         "https://invidious.nerdvpn.de",
@@ -224,7 +221,10 @@ def search_tracks_invidious(query, limit=8):
     for base in instances:
         try:
             url = f"{base}/api/v1/search?q={urllib.parse.quote(query)}&type=video&page=1"
-            req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "application/json"})
+            req = urllib.request.Request(
+                url,
+                headers={"User-Agent": UA, "Accept": "application/json"},
+            )
             with urllib.request.urlopen(req, timeout=10) as resp:
                 data = json.loads(resp.read().decode("utf-8", errors="ignore"))
             if isinstance(data, list) and data:
@@ -253,7 +253,23 @@ def search_tracks(query, limit=8):
 
     vid = extract_youtube_id(query)
     if vid:
-        # ... (поиск по прямой ссылке оставляем как есть) ...
+        opts = base_yt_opts()
+        opts["skip_download"] = True
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(f"https://www.youtube.com/watch?v={vid}", download=False)
+            title = info.get("title") or vid
+            uploader = info.get("uploader") or info.get("channel")
+            if uploader and uploader not in title:
+                title = f"{uploader} — {title}"
+            return [{
+                "video_id": vid,
+                "title": title,
+                "duration": info.get("duration"),
+            }]
+        except Exception as e:
+            print(f"[SEARCH] direct video error: {e}", flush=True)
+            raise RuntimeError(f"YouTube: {e}")
 
     opts = base_yt_opts()
     opts.update({
@@ -265,9 +281,8 @@ def search_tracks(query, limit=8):
     try:
         with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(f"ytsearch{limit}:{query}", download=False)
-        entries = info.get("entries") or []
         out = []
-        for e in entries:
+        for e in (info.get("entries") or []):
             if not e or not e.get("id"):
                 continue
             title = (e.get("title") or "Unknown").strip()
@@ -286,7 +301,6 @@ def search_tracks(query, limit=8):
     except Exception as e:
         print(f"[YOUTUBE-SEARCH] ошибка yt-dlp: {e}", flush=True)
 
-    # Резервный вариант — Invidious
     inv = search_tracks_invidious(query, limit)
     if inv:
         return inv
@@ -352,7 +366,6 @@ def resolve_media_info(video_id):
         return None
 
     def sort_key(c):
-        # Приоритет: аудио-only; m4a/AAC; меньший размер; без видео
         ext_rank = 0 if c["ext"] == "m4a" else (1 if "mp4" in c["ext"] else 2)
         codec_rank = 0 if ("mp4a" in c["acodec"] or "aac" in c["acodec"]) else (1 if "opus" in c["acodec"] else 2)
         fs = c["filesize"] if c["filesize"] else 10 ** 12
@@ -492,7 +505,6 @@ def run_job(job):
             run_ffmpeg(job, info, copy_audio=True)
         except Exception as e1:
             print(f"[JOB] first try failed {video_id}: {e1}", flush=True)
-            # Переспросим свежий URL (ссылки YouTube быстро протухают) и попробуем перекодировать
             try:
                 info2 = resolve_media_info(video_id)
                 if info2:
@@ -1018,4 +1030,3 @@ if __name__ == "__main__":
     print(f"Pocket Auto-DJ (YouTube) запущен: http://localhost:{PORT}", flush=True)
     print(f"FFmpeg: {'да' if HAS_FFMPEG else 'нет'}, кэш: {CACHE_DIR}", flush=True)
     Server(("0.0.0.0", PORT), Handler).serve_forever()
-EOF
