@@ -28,18 +28,6 @@ import yt_dlp
 
 socket.setdefaulttimeout(20)
 
-# Принудительно IPv4 — чтобы не было утечки мимо VPN/прокси через IPv6
-_orig_getaddrinfo = socket.getaddrinfo
-
-
-def _ipv4_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
-    res = _orig_getaddrinfo(host, port, family, type, proto, flags)
-    v4 = [r for r in res if r[0] == socket.AF_INET]
-    return v4 if v4 else res
-
-
-socket.getaddrinfo = _ipv4_getaddrinfo
-
 PORT = 8000
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CACHE_DIR = os.path.join(BASE_DIR, "cache")
@@ -88,7 +76,16 @@ PROXY_URL = None
 PROXY_SOCKS = None
 PROXY_HTTP_LOCAL = None
 PROXY_LOCK = threading.Lock()
-PROXY_PORTS = [2080, 2081, 10808, 10809, 1080, 7890, 7891, 8889, 8080, 8118, 20170, 10807]
+PROXY_PORTS = [
+    2080, 2081, 2082, 2086,
+    1080, 1081, 1082,
+    10808, 10809, 10807,
+    7890, 7891, 7892,
+    8889, 8080, 8118,
+    20170, 20171,
+    9050, 9150,
+    12333, 12334,
+]
 
 
 class MediaJob:
@@ -130,8 +127,6 @@ def is_rt_id(video_id):
     return str(video_id).startswith("rt_")
 
 
-# --- Автопоиск локального прокси INCY и мост SOCKS5 -> HTTP ---
-
 def _socks5_connect(socks_host, socks_port, host, port, timeout=8):
     s = socket.create_connection((socks_host, socks_port), timeout=timeout)
     s.settimeout(timeout)
@@ -167,32 +162,35 @@ def _socks5_connect(socks_host, socks_port, host, port, timeout=8):
     return s
 
 
-def _probe_http_connect(port, host="www.youtube.com", target_port=443):
-    try:
-        s = socket.create_connection(("127.0.0.1", port), timeout=0.5)
-        s.settimeout(0.8)
-        s.sendall(
-            f"CONNECT {host}:{target_port} HTTP/1.1\r\nHost: {host}:{target_port}\r\n\r\n".encode()
-        )
-        resp = s.recv(256)
-        s.close()
-        return resp.startswith(b"HTTP/") and b"200" in resp.split(b"\r\n", 1)[0]
-    except Exception:
-        return False
+def _probe_http_connect(port):
+    for host, target_port in [("1.1.1.1", 443), ("rutube.ru", 443)]:
+        try:
+            s = socket.create_connection(("127.0.0.1", port), timeout=0.5)
+            s.settimeout(0.8)
+            s.sendall(
+                f"CONNECT {host}:{target_port} HTTP/1.1\r\nHost: {host}:{target_port}\r\n\r\n".encode()
+            )
+            resp = s.recv(256)
+            s.close()
+            if resp.startswith(b"HTTP/") and b"200" in resp.split(b"\r\n", 1)[0]:
+                return True
+        except Exception:
+            pass
+    return False
 
 
 def _probe_socks5(port):
-    try:
-        s = _socks5_connect("127.0.0.1", port, "www.youtube.com", 443, timeout=1.5)
-        s.close()
-        return True
-    except Exception:
-        return False
+    for host, target_port in [("1.1.1.1", 443), ("rutube.ru", 443)]:
+        try:
+            s = _socks5_connect("127.0.0.1", port, host, target_port, timeout=1.5)
+            s.close()
+            return True
+        except Exception:
+            pass
+    return False
 
 
 class SocksBridge:
-    """Локальный HTTP CONNECT прокси, пересылающий в SOCKS5 INCY."""
-
     def __init__(self, socks_port, listen_port=18080):
         self.socks_port = socks_port
         self.listen_port = listen_port
@@ -222,7 +220,7 @@ class SocksBridge:
     def _handle(self, client):
         upstream = None
         try:
-            client.settimeout(10)
+            client.settimeout(15)
             data = b""
             while b"\r\n\r\n" not in data and len(data) < 8192:
                 chunk = client.recv(1024)
@@ -235,7 +233,10 @@ class SocksBridge:
                 client.sendall(b"HTTP/1.1 405 Method Not Allowed\r\n\r\n")
                 return
             hostport = parts[1]
-            host, port_s = hostport.rsplit(":", 1)
+            if hostport.startswith("["):
+                host, port_s = hostport[1:].split("]:", 1)
+            else:
+                host, port_s = hostport.rsplit(":", 1)
             port = int(port_s)
             upstream = _socks5_connect("127.0.0.1", self.socks_port, host, port, timeout=10)
             client.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
@@ -243,10 +244,14 @@ class SocksBridge:
             client.setblocking(False)
             upstream.setblocking(False)
             sockets = [client, upstream]
+            last_active = time.time()
             while True:
-                r, _, _ = select.select(sockets, [], [], 20)
+                r, _, _ = select.select(sockets, [], [], 1.0)
                 if not r:
-                    break
+                    if time.time() - last_active > 120:
+                        break
+                    continue
+                last_active = time.time()
                 for s in r:
                     other = upstream if s is client else client
                     try:
@@ -287,7 +292,6 @@ def detect_local_proxy(force=False):
         if PROXY_URL and not force:
             return PROXY_URL
 
-        # 1. Ищем HTTP CONNECT порт
         for port in PROXY_PORTS:
             if _probe_http_connect(port):
                 PROXY_URL = f"http://127.0.0.1:{port}"
@@ -296,20 +300,20 @@ def detect_local_proxy(force=False):
                 print(f"[PROXY] HTTP-прокси найден: {PROXY_URL}", flush=True)
                 return PROXY_URL
 
-        # 2. Ищем SOCKS5 порт и поднимаем мост
         for port in PROXY_PORTS:
             if _probe_socks5(port):
                 PROXY_SOCKS = port
-                try:
-                    bridge = SocksBridge(port, listen_port=18080)
-                    bridge.start()
-                    PROXY_HTTP_LOCAL = 18080
-                    PROXY_URL = "http://127.0.0.1:18080"
-                    apply_proxy_env(PROXY_URL)
-                    print(f"[PROXY] SOCKS5 {port} -> HTTP-мост {PROXY_URL}", flush=True)
-                    return PROXY_URL
-                except Exception as e:
-                    print(f"[PROXY] мост не поднялся на 18080: {e}", flush=True)
+                for bridge_port in (18080, 18081, 18082):
+                    try:
+                        bridge = SocksBridge(port, listen_port=bridge_port)
+                        bridge.start()
+                        PROXY_HTTP_LOCAL = bridge_port
+                        PROXY_URL = f"http://127.0.0.1:{bridge_port}"
+                        apply_proxy_env(PROXY_URL)
+                        print(f"[PROXY] SOCKS5 {port} -> HTTP-мост {PROXY_URL}", flush=True)
+                        return PROXY_URL
+                    except Exception:
+                        continue
 
         return None
 
@@ -471,9 +475,6 @@ def diag_network():
         "proxy_url": PROXY_URL,
         "socks_port": PROXY_SOCKS,
         "http_proxy_port": PROXY_HTTP_LOCAL,
-        "proxy_env": {
-            "HTTPS_PROXY": os.environ.get("HTTPS_PROXY"),
-        },
         "ip": None,
         "ip_error": None,
         "https_youtube": None,
@@ -489,7 +490,7 @@ def diag_network():
 
     try:
         req = urllib.request.Request("https://www.youtube.com/robots.txt", headers={"User-Agent": UA})
-        with urlopen_req(req, timeout=5) as resp:
+        with urlopen_req(req, timeout=6) as resp:
             res["https_youtube"] = {"ok": True, "status": resp.status}
     except Exception as e:
         res["https_youtube"] = {"ok": False, "error": str(e)[:160]}
