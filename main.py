@@ -1,11 +1,11 @@
 import base64
-import concurrent.futures
 import json
 import os
 import queue
 import re
 import shutil
 import socket
+import ssl
 import subprocess
 import threading
 import time
@@ -100,6 +100,14 @@ def decode_sc_id(video_id):
         return base64.urlsafe_b64decode(raw + pad).decode("utf-8")
     except Exception:
         return None
+
+
+def encode_rt_id(vid):
+    return "rt_" + str(vid)
+
+
+def is_rt_id(video_id):
+    return str(video_id).startswith("rt_")
 
 
 def set_progress(video_id, status, percent=0, message="", duration=None):
@@ -231,6 +239,95 @@ def extract_youtube_id(text):
     return None
 
 
+def diag_network():
+    res = {
+        "proxy_env": {
+            "ALL_PROXY": os.environ.get("ALL_PROXY"),
+            "HTTPS_PROXY": os.environ.get("HTTPS_PROXY"),
+            "HTTP_PROXY": os.environ.get("HTTP_PROXY"),
+        },
+        "ip": None,
+        "ip_error": None,
+        "tcp": {},
+    }
+
+    try:
+        ctx = None
+        if os.environ.get("SSL_CERT_FILE"):
+            try:
+                ctx = ssl.create_default_context(cafile=os.environ.get("SSL_CERT_FILE"))
+            except Exception:
+                ctx = None
+        req = urllib.request.Request(
+            "https://api.ipify.org?format=json",
+            headers={"User-Agent": UA},
+        )
+        with urllib.request.urlopen(req, timeout=5, context=ctx) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+            res["ip"] = data.get("ip")
+    except Exception as e:
+        res["ip_error"] = str(e)
+
+    for host, port in [
+        ("www.youtube.com", 443),
+        ("api-v2.soundcloud.com", 443),
+        ("rutube.ru", 443),
+    ]:
+        t0 = time.time()
+        try:
+            with socket.create_connection((host, port), timeout=4):
+                res["tcp"][host] = {
+                    "ok": True,
+                    "ms": int((time.time() - t0) * 1000),
+                }
+        except Exception as e:
+            res["tcp"][host] = {
+                "ok": False,
+                "error": str(e),
+                "ms": int((time.time() - t0) * 1000),
+            }
+
+    return res
+
+
+def search_tracks_rutube(query, limit=8):
+    url = (
+        "https://rutube.ru/api/search/video/"
+        f"?query={urllib.parse.quote(query)}&limit={limit}"
+    )
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": UA,
+            "Accept": "application/json",
+            "Referer": "https://rutube.ru/",
+        },
+    )
+    ctx = None
+    try:
+        if os.environ.get("SSL_CERT_FILE"):
+            ctx = ssl.create_default_context(cafile=os.environ.get("SSL_CERT_FILE"))
+    except Exception:
+        ctx = None
+    with urllib.request.urlopen(req, timeout=5, context=ctx) as resp:
+        data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+
+    results = data.get("results") or data.get("video") or []
+    out = []
+    for v in results:
+        vid = v.get("id")
+        if not vid:
+            continue
+        out.append({
+            "video_id": encode_rt_id(vid),
+            "title": (v.get("title") or "Unknown").strip(),
+            "duration": v.get("duration"),
+        })
+        if len(out) >= limit:
+            break
+    return out
+
+
 def search_tracks_youtube(query, limit=8):
     opts = base_yt_opts()
     opts.update({
@@ -241,8 +338,9 @@ def search_tracks_youtube(query, limit=8):
     })
     with yt_dlp.YoutubeDL(opts) as ydl:
         info = ydl.extract_info(f"ytsearch{limit}:{query}", download=False)
+    entries = info.get("entries") or []
     out = []
-    for e in (info.get("entries") or []):
+    for e in entries:
         if not e or not e.get("id"):
             continue
         title = (e.get("title") or "Unknown").strip()
@@ -256,6 +354,8 @@ def search_tracks_youtube(query, limit=8):
         })
         if len(out) >= limit:
             break
+    if not out:
+        raise RuntimeError("пустой результат")
     return out
 
 
@@ -289,6 +389,8 @@ def search_tracks_soundcloud(query, limit=8):
         })
         if len(out_sc) >= limit:
             break
+    if not out_sc:
+        raise RuntimeError("пустой результат")
     return out_sc
 
 
@@ -307,7 +409,13 @@ def search_tracks_invidious(query, limit=8):
             url,
             headers={"User-Agent": UA, "Accept": "application/json"},
         )
-        with urllib.request.urlopen(req, timeout=4) as resp:
+        ctx = None
+        try:
+            if os.environ.get("SSL_CERT_FILE"):
+                ctx = ssl.create_default_context(cafile=os.environ.get("SSL_CERT_FILE"))
+        except Exception:
+            ctx = None
+        with urllib.request.urlopen(req, timeout=4, context=ctx) as resp:
             data = json.loads(resp.read().decode("utf-8", errors="ignore"))
         if not isinstance(data, list):
             return []
@@ -331,6 +439,7 @@ def search_tracks_invidious(query, limit=8):
     ex = ThreadPoolExecutor(max_workers=3)
     futs = {ex.submit(fetch_instance, base): base for base in instances}
     deadline = time.time() + 4.5
+    last_err = None
     try:
         while futs and time.time() < deadline:
             done, _ = wait(
@@ -345,9 +454,11 @@ def search_tracks_invidious(query, limit=8):
                     if res:
                         ex.shutdown(wait=False, cancel_futures=True)
                         return res
-                except Exception:
-                    pass
-        return []
+                except Exception as e:
+                    last_err = str(e)
+        if last_err:
+            raise RuntimeError(last_err[:120])
+        raise RuntimeError("пустой результат")
     finally:
         ex.shutdown(wait=False, cancel_futures=True)
 
@@ -371,28 +482,27 @@ def search_tracks(query, limit=8):
             "duration": info.get("duration"),
         }]
 
-    sources = [
+    preferred = [
         ("YouTube", search_tracks_youtube),
         ("SoundCloud", search_tracks_soundcloud),
         ("Invidious", search_tracks_invidious),
     ]
-
     errors = []
-    ex = ThreadPoolExecutor(max_workers=3)
-    futs = {ex.submit(fn, query, limit): name for name, fn in sources}
-    deadline = time.time() + 9.0
+
+    ex = ThreadPoolExecutor(max_workers=4)
+    pref_futs = {ex.submit(fn, query, limit): name for name, fn in preferred}
+    rt_fut = ex.submit(search_tracks_rutube, query, limit)
+    deadline_pref = time.time() + 4.0
 
     try:
-        while futs and time.time() < deadline:
+        while pref_futs and time.time() < deadline_pref:
             done, _ = wait(
-                list(futs.keys()),
-                timeout=max(0.1, deadline - time.time()),
+                list(pref_futs.keys()),
+                timeout=max(0.1, deadline_pref - time.time()),
                 return_when=FIRST_COMPLETED,
             )
-            if not done:
-                break
             for fut in done:
-                name = futs.pop(fut)
+                name = pref_futs.pop(fut)
                 try:
                     res = fut.result()
                     if res:
@@ -402,7 +512,21 @@ def search_tracks(query, limit=8):
                 except Exception as e:
                     errors.append(f"{name}: {str(e)[:120]}")
 
-        for fut, name in list(futs.items()):
+        # Если YouTube/SoundCloud/Invidious не успели — проверяем Rutube
+        rt_deadline = time.time() + 1.5
+        while not rt_fut.done() and time.time() < rt_deadline:
+            time.sleep(0.05)
+        if rt_fut.done():
+            try:
+                rt_res = rt_fut.result()
+                if rt_res:
+                    ex.shutdown(wait=False, cancel_futures=True)
+                    return rt_res
+            except Exception as e:
+                errors.append(f"Rutube: {str(e)[:120]}")
+
+        # Дадим preferred ещё немного времени, если всё ещё висят
+        for fut, name in list(pref_futs.items()):
             fut.cancel()
             errors.append(f"{name}: таймаут")
     finally:
@@ -412,11 +536,15 @@ def search_tracks(query, limit=8):
 
 
 def resolve_media_info(video_id):
-    sc_url = decode_sc_id(video_id)
+    vid = str(video_id)
+    sc_url = decode_sc_id(vid)
     if sc_url:
         target_url = sc_url
+    elif is_rt_id(vid):
+        rt_id = vid[3:]
+        target_url = f"https://rutube.ru/video/{rt_id}/"
     else:
-        target_url = f"https://www.youtube.com/watch?v={video_id}"
+        target_url = f"https://www.youtube.com/watch?v={vid}"
 
     opts = base_yt_opts()
     opts["skip_download"] = True
@@ -931,6 +1059,10 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/ping":
             self.send_json(200, {"ok": True})
+            return
+
+        if path == "/diag":
+            self.send_json(200, diag_network())
             return
 
         if path == "/icon.svg":
