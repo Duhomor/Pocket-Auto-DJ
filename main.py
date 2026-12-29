@@ -1,4 +1,5 @@
 import base64
+import concurrent.futures
 import json
 import os
 import queue
@@ -11,6 +12,7 @@ import time
 import traceback
 import urllib.parse
 import urllib.request
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 try:
@@ -201,8 +203,9 @@ def base_yt_opts():
         "no_warnings": True,
         "noplaylist": True,
         "nocheckcertificate": True,
-        "socket_timeout": 20,
-        "retries": 2,
+        "socket_timeout": 6,
+        "retries": 0,
+        "extractor_retries": 0,
         "geo_bypass": True,
         "http_headers": {
             "User-Agent": UA,
@@ -228,6 +231,67 @@ def extract_youtube_id(text):
     return None
 
 
+def search_tracks_youtube(query, limit=8):
+    opts = base_yt_opts()
+    opts.update({
+        "extract_flat": True,
+        "skip_download": True,
+        "playlistend": limit,
+        "ignore_no_formats_error": True,
+    })
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(f"ytsearch{limit}:{query}", download=False)
+    out = []
+    for e in (info.get("entries") or []):
+        if not e or not e.get("id"):
+            continue
+        title = (e.get("title") or "Unknown").strip()
+        uploader = e.get("uploader") or e.get("channel")
+        if uploader and uploader not in title:
+            title = f"{uploader} — {title}"
+        out.append({
+            "video_id": str(e["id"]),
+            "title": title,
+            "duration": e.get("duration"),
+        })
+        if len(out) >= limit:
+            break
+    return out
+
+
+def search_tracks_soundcloud(query, limit=8):
+    opts_sc = {
+        "quiet": True,
+        "no_warnings": True,
+        "extract_flat": True,
+        "skip_download": True,
+        "playlistend": limit,
+        "socket_timeout": 6,
+        "retries": 0,
+    }
+    with yt_dlp.YoutubeDL(opts_sc) as ydl:
+        info_sc = ydl.extract_info(f"scsearch{limit}:{query}", download=False)
+    out_sc = []
+    for e in (info_sc.get("entries") or []):
+        if not e:
+            continue
+        url = e.get("url") or e.get("webpage_url")
+        if not url:
+            continue
+        title = (e.get("title") or "Unknown").strip()
+        uploader = e.get("uploader") or e.get("channel")
+        if uploader and uploader not in title:
+            title = f"{uploader} — {title}"
+        out_sc.append({
+            "video_id": encode_sc_id(url),
+            "title": title,
+            "duration": e.get("duration"),
+        })
+        if len(out_sc) >= limit:
+            break
+    return out_sc
+
+
 def search_tracks_invidious(query, limit=8):
     instances = [
         "https://inv.nadeko.net",
@@ -236,66 +300,56 @@ def search_tracks_invidious(query, limit=8):
         "https://invidious.f5.si",
         "https://iv.melmac.space",
     ]
-    for base in instances:
-        try:
-            url = f"{base}/api/v1/search?q={urllib.parse.quote(query)}&type=video&page=1"
-            req = urllib.request.Request(
-                url,
-                headers={"User-Agent": UA, "Accept": "application/json"},
-            )
-            with urllib.request.urlopen(req, timeout=10) as resp:
-                data = json.loads(resp.read().decode("utf-8", errors="ignore"))
-            if isinstance(data, list) and data:
-                out = []
-                for item in data[:limit]:
-                    if item.get("type") != "video" or not item.get("videoId"):
-                        continue
-                    title = item.get("title", "Unknown")
-                    author = item.get("author")
-                    if author and author not in title:
-                        title = f"{author} — {title}"
-                    out.append({
-                        "video_id": item["videoId"],
-                        "title": title,
-                        "duration": item.get("lengthSeconds"),
-                    })
-                if out:
-                    return out
-        except Exception as e:
-            print(f"[INVIDIOUS] {base} ошибка: {e}", flush=True)
-    return []
 
-
-def search_tracks_soundcloud(query, limit=8):
-    try:
-        opts_sc = {
-            "quiet": True,
-            "no_warnings": True,
-            "extract_flat": True,
-            "skip_download": True,
-            "playlistend": limit,
-        }
-        with yt_dlp.YoutubeDL(opts_sc) as ydl:
-            info_sc = ydl.extract_info(f"scsearch{limit}:{query}", download=False)
-        out_sc = []
-        for e in (info_sc.get("entries") or []):
-            if not e or not e.get("url"):
+    def fetch_instance(base):
+        url = f"{base}/api/v1/search?q={urllib.parse.quote(query)}&type=video&page=1"
+        req = urllib.request.Request(
+            url,
+            headers={"User-Agent": UA, "Accept": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=4) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+        if not isinstance(data, list):
+            return []
+        out = []
+        for item in data:
+            if item.get("type") != "video" or not item.get("videoId"):
                 continue
-            title = (e.get("title") or "Unknown").strip()
-            uploader = e.get("uploader") or e.get("channel")
-            if uploader and uploader not in title:
-                title = f"{uploader} — {title}"
-            out_sc.append({
-                "video_id": encode_sc_id(e["url"]),
+            title = item.get("title", "Unknown")
+            author = item.get("author")
+            if author and author not in title:
+                title = f"{author} — {title}"
+            out.append({
+                "video_id": item["videoId"],
                 "title": title,
-                "duration": e.get("duration"),
+                "duration": item.get("lengthSeconds"),
             })
-            if len(out_sc) >= limit:
+            if len(out) >= limit:
                 break
-        return out_sc
-    except Exception as e:
-        print(f"[SOUNDCLOUD-SEARCH] ошибка: {e}", flush=True)
+        return out
+
+    ex = ThreadPoolExecutor(max_workers=3)
+    futs = {ex.submit(fetch_instance, base): base for base in instances}
+    deadline = time.time() + 4.5
+    try:
+        while futs and time.time() < deadline:
+            done, _ = wait(
+                list(futs.keys()),
+                timeout=max(0.1, deadline - time.time()),
+                return_when=FIRST_COMPLETED,
+            )
+            for fut in done:
+                futs.pop(fut, None)
+                try:
+                    res = fut.result()
+                    if res:
+                        ex.shutdown(wait=False, cancel_futures=True)
+                        return res
+                except Exception:
+                    pass
         return []
+    finally:
+        ex.shutdown(wait=False, cancel_futures=True)
 
 
 def search_tracks(query, limit=8):
@@ -305,64 +359,56 @@ def search_tracks(query, limit=8):
     if vid:
         opts = base_yt_opts()
         opts["skip_download"] = True
-        try:
-            with yt_dlp.YoutubeDL(opts) as ydl:
-                info = ydl.extract_info(f"https://www.youtube.com/watch?v={vid}", download=False)
-            title = info.get("title") or vid
-            uploader = info.get("uploader") or info.get("channel")
-            if uploader and uploader not in title:
-                title = f"{uploader} — {title}"
-            return [{
-                "video_id": vid,
-                "title": title,
-                "duration": info.get("duration"),
-            }]
-        except Exception as e:
-            print(f"[SEARCH] direct video error: {e}", flush=True)
-            raise RuntimeError(f"YouTube: {e}")
-
-    yt_err = ""
-    try:
-        opts = base_yt_opts()
-        opts.update({
-            "extract_flat": True,
-            "skip_download": True,
-            "playlistend": limit,
-            "ignore_no_formats_error": True,
-        })
         with yt_dlp.YoutubeDL(opts) as ydl:
-            info = ydl.extract_info(f"ytsearch{limit}:{query}", download=False)
-        out = []
-        for e in (info.get("entries") or []):
-            if not e or not e.get("id"):
-                continue
-            title = (e.get("title") or "Unknown").strip()
-            uploader = e.get("uploader") or e.get("channel")
-            if uploader and uploader not in title:
-                title = f"{uploader} — {title}"
-            out.append({
-                "video_id": str(e["id"]),
-                "title": title,
-                "duration": e.get("duration"),
-            })
-            if len(out) >= limit:
+            info = ydl.extract_info(f"https://www.youtube.com/watch?v={vid}", download=False)
+        title = info.get("title") or vid
+        uploader = info.get("uploader") or info.get("channel")
+        if uploader and uploader not in title:
+            title = f"{uploader} — {title}"
+        return [{
+            "video_id": vid,
+            "title": title,
+            "duration": info.get("duration"),
+        }]
+
+    sources = [
+        ("YouTube", search_tracks_youtube),
+        ("SoundCloud", search_tracks_soundcloud),
+        ("Invidious", search_tracks_invidious),
+    ]
+
+    errors = []
+    ex = ThreadPoolExecutor(max_workers=3)
+    futs = {ex.submit(fn, query, limit): name for name, fn in sources}
+    deadline = time.time() + 9.0
+
+    try:
+        while futs and time.time() < deadline:
+            done, _ = wait(
+                list(futs.keys()),
+                timeout=max(0.1, deadline - time.time()),
+                return_when=FIRST_COMPLETED,
+            )
+            if not done:
                 break
-        if out:
-            return out
-        yt_err = "пустой список"
-    except Exception as e:
-        yt_err = str(e)
-        print(f"[YOUTUBE-SEARCH] ошибка yt-dlp: {e}", flush=True)
+            for fut in done:
+                name = futs.pop(fut)
+                try:
+                    res = fut.result()
+                    if res:
+                        ex.shutdown(wait=False, cancel_futures=True)
+                        return res
+                    errors.append(f"{name}: пусто")
+                except Exception as e:
+                    errors.append(f"{name}: {str(e)[:120]}")
 
-    inv = search_tracks_invidious(query, limit)
-    if inv:
-        return inv
+        for fut, name in list(futs.items()):
+            fut.cancel()
+            errors.append(f"{name}: таймаут")
+    finally:
+        ex.shutdown(wait=False, cancel_futures=True)
 
-    sc = search_tracks_soundcloud(query, limit)
-    if sc:
-        return sc
-
-    raise RuntimeError(f"Ничего не найдено (YouTube: {yt_err}; Invidious и SoundCloud пусты)")
+    raise RuntimeError("; ".join(errors) if errors else "Поиск не удался")
 
 
 def resolve_media_info(video_id):
