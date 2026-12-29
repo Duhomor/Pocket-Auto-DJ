@@ -334,15 +334,19 @@ def urlopen_req(req_or_url, timeout=6, headers=None):
         req = req_or_url
 
     ctx = get_ssl_context()
+
+    if PROXY_URL:
+        handlers = [
+            urllib.request.ProxyHandler({"http": PROXY_URL, "https": PROXY_URL}),
+        ]
+        if ctx:
+            handlers.append(urllib.request.HTTPSHandler(context=ctx))
+        opener = urllib.request.build_opener(*handlers)
+        return opener.open(req, timeout=timeout)
+
     kwargs = {"timeout": timeout}
     if ctx:
         kwargs["context"] = ctx
-
-    if PROXY_URL:
-        opener = urllib.request.build_opener(
-            urllib.request.ProxyHandler({"http": PROXY_URL, "https": PROXY_URL})
-        )
-        return opener.open(req, **kwargs)
     return urllib.request.urlopen(req, **kwargs)
 
 
@@ -444,7 +448,7 @@ def base_yt_opts():
         "no_warnings": True,
         "noplaylist": True,
         "nocheckcertificate": True,
-        "socket_timeout": 6,
+        "socket_timeout": 10,
         "retries": 0,
         "extractor_retries": 0,
         "geo_bypass": True,
@@ -490,7 +494,7 @@ def diag_network():
 
     try:
         req = urllib.request.Request("https://www.youtube.com/robots.txt", headers={"User-Agent": UA})
-        with urlopen_req(req, timeout=6) as resp:
+        with urlopen_req(req, timeout=8) as resp:
             res["https_youtube"] = {"ok": True, "status": resp.status}
     except Exception as e:
         res["https_youtube"] = {"ok": False, "error": str(e)[:160]}
@@ -518,7 +522,7 @@ def search_tracks_rutube(query, limit=8):
         url,
         headers={"User-Agent": UA, "Accept": "application/json", "Referer": "https://rutube.ru/"},
     )
-    with urlopen_req(req, timeout=5) as resp:
+    with urlopen_req(req, timeout=6) as resp:
         data = json.loads(resp.read().decode("utf-8", errors="ignore"))
     results = data.get("results") or data.get("video") or []
     out = []
@@ -610,7 +614,7 @@ def search_tracks_invidious(query, limit=8):
     def fetch_instance(base):
         url = f"{base}/api/v1/search?q={urllib.parse.quote(query)}&type=video&page=1"
         req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "application/json"})
-        with urlopen_req(req, timeout=4) as resp:
+        with urlopen_req(req, timeout=5) as resp:
             data = json.loads(resp.read().decode("utf-8", errors="ignore"))
         if not isinstance(data, list):
             return []
@@ -633,7 +637,7 @@ def search_tracks_invidious(query, limit=8):
 
     ex = ThreadPoolExecutor(max_workers=3)
     futs = {ex.submit(fetch_instance, base): base for base in instances}
-    deadline = time.time() + 4.5
+    deadline = time.time() + 5.0
     last_err = None
     try:
         while futs and time.time() < deadline:
@@ -679,7 +683,7 @@ def search_tracks(query, limit=8):
     ex = ThreadPoolExecutor(max_workers=4)
     pref_futs = {ex.submit(fn, query, limit): name for name, fn in preferred}
     rt_fut = ex.submit(search_tracks_rutube, query, limit)
-    deadline_pref = time.time() + 5.0
+    deadline_pref = time.time() + 6.5
     try:
         while pref_futs and time.time() < deadline_pref:
             done, _ = wait(list(pref_futs.keys()), timeout=max(0.1, deadline_pref - time.time()), return_when=FIRST_COMPLETED)
