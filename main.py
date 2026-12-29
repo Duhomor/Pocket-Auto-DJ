@@ -1,3 +1,4 @@
+import base64
 import json
 import os
 import queue
@@ -80,6 +81,23 @@ class MediaJob:
         self.done = False
         self.process = None
         self.duration = 0
+
+
+def encode_sc_id(url):
+    b = base64.urlsafe_b64encode(url.encode("utf-8")).decode("ascii").rstrip("=")
+    return "sc_" + b
+
+
+def decode_sc_id(video_id):
+    vid = str(video_id)
+    if not vid.startswith("sc_"):
+        return None
+    raw = vid[3:]
+    pad = "=" * ((4 - len(raw) % 4) % 4)
+    try:
+        return base64.urlsafe_b64decode(raw + pad).decode("utf-8")
+    except Exception:
+        return None
 
 
 def set_progress(video_id, status, percent=0, message="", duration=None):
@@ -191,7 +209,7 @@ def base_yt_opts():
         },
         "extractor_args": {
             "youtube": {
-                "player_client": ["android_vr", "ios", "tv_simply", "tv"],
+                "player_client": ["ios", "visionos", "tv_simply", "android_vr"],
             }
         },
     }
@@ -248,6 +266,38 @@ def search_tracks_invidious(query, limit=8):
     return []
 
 
+def search_tracks_soundcloud(query, limit=8):
+    try:
+        opts_sc = {
+            "quiet": True,
+            "no_warnings": True,
+            "extract_flat": True,
+            "skip_download": True,
+            "playlistend": limit,
+        }
+        with yt_dlp.YoutubeDL(opts_sc) as ydl:
+            info_sc = ydl.extract_info(f"scsearch{limit}:{query}", download=False)
+        out_sc = []
+        for e in (info_sc.get("entries") or []):
+            if not e or not e.get("url"):
+                continue
+            title = (e.get("title") or "Unknown").strip()
+            uploader = e.get("uploader") or e.get("channel")
+            if uploader and uploader not in title:
+                title = f"{uploader} — {title}"
+            out_sc.append({
+                "video_id": encode_sc_id(e["url"]),
+                "title": title,
+                "duration": e.get("duration"),
+            })
+            if len(out_sc) >= limit:
+                break
+        return out_sc
+    except Exception as e:
+        print(f"[SOUNDCLOUD-SEARCH] ошибка: {e}", flush=True)
+        return []
+
+
 def search_tracks(query, limit=8):
     limit = max(1, min(20, int(limit)))
 
@@ -271,14 +321,15 @@ def search_tracks(query, limit=8):
             print(f"[SEARCH] direct video error: {e}", flush=True)
             raise RuntimeError(f"YouTube: {e}")
 
-    opts = base_yt_opts()
-    opts.update({
-        "extract_flat": True,
-        "skip_download": True,
-        "playlistend": limit,
-        "ignore_no_formats_error": True,
-    })
+    yt_err = ""
     try:
+        opts = base_yt_opts()
+        opts.update({
+            "extract_flat": True,
+            "skip_download": True,
+            "playlistend": limit,
+            "ignore_no_formats_error": True,
+        })
         with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(f"ytsearch{limit}:{query}", download=False)
         out = []
@@ -298,23 +349,33 @@ def search_tracks(query, limit=8):
                 break
         if out:
             return out
+        yt_err = "пустой список"
     except Exception as e:
+        yt_err = str(e)
         print(f"[YOUTUBE-SEARCH] ошибка yt-dlp: {e}", flush=True)
 
     inv = search_tracks_invidious(query, limit)
     if inv:
         return inv
 
-    raise RuntimeError("Поиск не дал результатов ни через YouTube, ни через Invidious")
+    sc = search_tracks_soundcloud(query, limit)
+    if sc:
+        return sc
+
+    raise RuntimeError(f"Ничего не найдено (YouTube: {yt_err}; Invidious и SoundCloud пусты)")
 
 
 def resolve_media_info(video_id):
+    sc_url = decode_sc_id(video_id)
+    if sc_url:
+        target_url = sc_url
+    else:
+        target_url = f"https://www.youtube.com/watch?v={video_id}"
+
     opts = base_yt_opts()
     opts["skip_download"] = True
     with yt_dlp.YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(
-            f"https://www.youtube.com/watch?v={video_id}", download=False
-        )
+        info = ydl.extract_info(target_url, download=False)
 
     if not info:
         return None
@@ -366,8 +427,8 @@ def resolve_media_info(video_id):
         return None
 
     def sort_key(c):
-        ext_rank = 0 if c["ext"] == "m4a" else (1 if "mp4" in c["ext"] else 2)
-        codec_rank = 0 if ("mp4a" in c["acodec"] or "aac" in c["acodec"]) else (1 if "opus" in c["acodec"] else 2)
+        ext_rank = 0 if c["ext"] in ("m4a", "mp3") else (1 if "mp4" in c["ext"] else 2)
+        codec_rank = 0 if ("mp4a" in c["acodec"] or "aac" in c["acodec"] or "mp3" in c["acodec"]) else (1 if "opus" in c["acodec"] else 2)
         fs = c["filesize"] if c["filesize"] else 10 ** 12
         return (
             0 if c["is_audio_only"] else 1,
@@ -496,7 +557,7 @@ def run_job(job):
 
         info = resolve_media_info(video_id)
         if not info:
-            raise RuntimeError("Не удалось получить ссылку на YouTube")
+            raise RuntimeError("Не удалось получить ссылку на аудио")
 
         job.duration = info.get("duration") or 0
         set_progress(video_id, "downloading", 0, duration=job.duration)
@@ -997,7 +1058,7 @@ class Handler(BaseHTTPRequestHandler):
                 payload = json.loads(body.decode("utf-8"))
                 query = payload.get("query", "").strip()
                 limit = int(payload.get("limit", 8))
-                print(f"[SEARCH] YouTube: {query!r}", flush=True)
+                print(f"[SEARCH] query={query!r}", flush=True)
                 tracks = search_tracks(query, limit)
                 print(f"[SEARCH] найдено: {len(tracks)}", flush=True)
                 self.send_json(200, tracks)
@@ -1027,6 +1088,6 @@ if __name__ == "__main__":
     cleanup_cache()
     for _ in range(PRECACHE_WORKERS):
         threading.Thread(target=precache_worker, daemon=True).start()
-    print(f"Pocket Auto-DJ (YouTube) запущен: http://localhost:{PORT}", flush=True)
+    print(f"Pocket Auto-DJ запущен: http://localhost:{PORT}", flush=True)
     print(f"FFmpeg: {'да' if HAS_FFMPEG else 'нет'}, кэш: {CACHE_DIR}", flush=True)
     Server(("0.0.0.0", PORT), Handler).serve_forever()
