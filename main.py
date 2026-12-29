@@ -1,8 +1,10 @@
 import base64
+import ipaddress
 import json
 import os
 import queue
 import re
+import select
 import shutil
 import socket
 import ssl
@@ -25,6 +27,18 @@ except Exception:
 import yt_dlp
 
 socket.setdefaulttimeout(20)
+
+# Принудительно IPv4 — чтобы не было утечки мимо VPN/прокси через IPv6
+_orig_getaddrinfo = socket.getaddrinfo
+
+
+def _ipv4_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
+    res = _orig_getaddrinfo(host, port, family, type, proto, flags)
+    v4 = [r for r in res if r[0] == socket.AF_INET]
+    return v4 if v4 else res
+
+
+socket.getaddrinfo = _ipv4_getaddrinfo
 
 PORT = 8000
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -70,6 +84,12 @@ PRECACHE_WORKERS = 2
 JOBS = {}
 JOBS_LOCK = threading.RLock()
 
+PROXY_URL = None
+PROXY_SOCKS = None
+PROXY_HTTP_LOCAL = None
+PROXY_LOCK = threading.Lock()
+PROXY_PORTS = [2080, 2081, 10808, 10809, 1080, 7890, 7891, 8889, 8080, 8118, 20170, 10807]
+
 
 class MediaJob:
     def __init__(self, video_id):
@@ -108,6 +128,218 @@ def encode_rt_id(vid):
 
 def is_rt_id(video_id):
     return str(video_id).startswith("rt_")
+
+
+# --- Автопоиск локального прокси INCY и мост SOCKS5 -> HTTP ---
+
+def _socks5_connect(socks_host, socks_port, host, port, timeout=8):
+    s = socket.create_connection((socks_host, socks_port), timeout=timeout)
+    s.settimeout(timeout)
+    s.sendall(b"\x05\x01\x00")
+    rep = s.recv(2)
+    if len(rep) < 2 or rep[0] != 5 or rep[1] != 0:
+        s.close()
+        raise OSError("SOCKS5 auth failed")
+
+    try:
+        ip = ipaddress.ip_address(host)
+        if ip.version == 4:
+            addr = b"\x01" + ip.packed
+        else:
+            addr = b"\x04" + ip.packed
+    except ValueError:
+        hb = host.encode("utf-8")
+        addr = b"\x03" + bytes([len(hb)]) + hb
+
+    s.sendall(b"\x05\x01\x00" + addr + port.to_bytes(2, "big"))
+    hdr = s.recv(4)
+    if len(hdr) < 4 or hdr[1] != 0:
+        s.close()
+        raise OSError("SOCKS5 connect failed")
+    atyp = hdr[3]
+    if atyp == 1:
+        s.recv(4 + 2)
+    elif atyp == 4:
+        s.recv(16 + 2)
+    elif atyp == 3:
+        ln = s.recv(1)[0]
+        s.recv(ln + 2)
+    return s
+
+
+def _probe_http_connect(port, host="www.youtube.com", target_port=443):
+    try:
+        s = socket.create_connection(("127.0.0.1", port), timeout=0.5)
+        s.settimeout(0.8)
+        s.sendall(
+            f"CONNECT {host}:{target_port} HTTP/1.1\r\nHost: {host}:{target_port}\r\n\r\n".encode()
+        )
+        resp = s.recv(256)
+        s.close()
+        return resp.startswith(b"HTTP/") and b"200" in resp.split(b"\r\n", 1)[0]
+    except Exception:
+        return False
+
+
+def _probe_socks5(port):
+    try:
+        s = _socks5_connect("127.0.0.1", port, "www.youtube.com", 443, timeout=1.5)
+        s.close()
+        return True
+    except Exception:
+        return False
+
+
+class SocksBridge:
+    """Локальный HTTP CONNECT прокси, пересылающий в SOCKS5 INCY."""
+
+    def __init__(self, socks_port, listen_port=18080):
+        self.socks_port = socks_port
+        self.listen_port = listen_port
+        self.sock = None
+        self.thread = None
+        self.stop_event = threading.Event()
+
+    def start(self):
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.sock.bind(("127.0.0.1", self.listen_port))
+        self.sock.listen(50)
+        self.sock.settimeout(0.5)
+        self.thread = threading.Thread(target=self._loop, daemon=True)
+        self.thread.start()
+
+    def _loop(self):
+        while not self.stop_event.is_set():
+            try:
+                client, _ = self.sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            threading.Thread(target=self._handle, args=(client,), daemon=True).start()
+
+    def _handle(self, client):
+        upstream = None
+        try:
+            client.settimeout(10)
+            data = b""
+            while b"\r\n\r\n" not in data and len(data) < 8192:
+                chunk = client.recv(1024)
+                if not chunk:
+                    return
+                data += chunk
+            first_line = data.split(b"\r\n", 1)[0].decode("utf-8", errors="ignore")
+            parts = first_line.split()
+            if len(parts) < 2 or parts[0].upper() != "CONNECT":
+                client.sendall(b"HTTP/1.1 405 Method Not Allowed\r\n\r\n")
+                return
+            hostport = parts[1]
+            host, port_s = hostport.rsplit(":", 1)
+            port = int(port_s)
+            upstream = _socks5_connect("127.0.0.1", self.socks_port, host, port, timeout=10)
+            client.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+
+            client.setblocking(False)
+            upstream.setblocking(False)
+            sockets = [client, upstream]
+            while True:
+                r, _, _ = select.select(sockets, [], [], 20)
+                if not r:
+                    break
+                for s in r:
+                    other = upstream if s is client else client
+                    try:
+                        buf = s.recv(65536)
+                    except BlockingIOError:
+                        continue
+                    if not buf:
+                        return
+                    other.setblocking(True)
+                    try:
+                        other.sendall(buf)
+                    finally:
+                        other.setblocking(False)
+        except Exception:
+            pass
+        finally:
+            try:
+                client.close()
+            except Exception:
+                pass
+            try:
+                if upstream:
+                    upstream.close()
+            except Exception:
+                pass
+
+
+def apply_proxy_env(proxy_url):
+    if not proxy_url:
+        return
+    for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+        os.environ[k] = proxy_url
+
+
+def detect_local_proxy(force=False):
+    global PROXY_URL, PROXY_SOCKS, PROXY_HTTP_LOCAL
+    with PROXY_LOCK:
+        if PROXY_URL and not force:
+            return PROXY_URL
+
+        # 1. Ищем HTTP CONNECT порт
+        for port in PROXY_PORTS:
+            if _probe_http_connect(port):
+                PROXY_URL = f"http://127.0.0.1:{port}"
+                PROXY_HTTP_LOCAL = port
+                apply_proxy_env(PROXY_URL)
+                print(f"[PROXY] HTTP-прокси найден: {PROXY_URL}", flush=True)
+                return PROXY_URL
+
+        # 2. Ищем SOCKS5 порт и поднимаем мост
+        for port in PROXY_PORTS:
+            if _probe_socks5(port):
+                PROXY_SOCKS = port
+                try:
+                    bridge = SocksBridge(port, listen_port=18080)
+                    bridge.start()
+                    PROXY_HTTP_LOCAL = 18080
+                    PROXY_URL = "http://127.0.0.1:18080"
+                    apply_proxy_env(PROXY_URL)
+                    print(f"[PROXY] SOCKS5 {port} -> HTTP-мост {PROXY_URL}", flush=True)
+                    return PROXY_URL
+                except Exception as e:
+                    print(f"[PROXY] мост не поднялся на 18080: {e}", flush=True)
+
+        return None
+
+
+def get_ssl_context():
+    try:
+        if os.environ.get("SSL_CERT_FILE"):
+            return ssl.create_default_context(cafile=os.environ.get("SSL_CERT_FILE"))
+    except Exception:
+        pass
+    return None
+
+
+def urlopen_req(req_or_url, timeout=6, headers=None):
+    if isinstance(req_or_url, str):
+        req = urllib.request.Request(req_or_url, headers=headers or {"User-Agent": UA})
+    else:
+        req = req_or_url
+
+    ctx = get_ssl_context()
+    kwargs = {"timeout": timeout}
+    if ctx:
+        kwargs["context"] = ctx
+
+    if PROXY_URL:
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({"http": PROXY_URL, "https": PROXY_URL})
+        )
+        return opener.open(req, **kwargs)
+    return urllib.request.urlopen(req, **kwargs)
 
 
 def set_progress(video_id, status, percent=0, message="", duration=None):
@@ -171,21 +403,17 @@ def list_cache_files():
 def cleanup_cache(exclude_path=None):
     now = time.time()
     protected = set()
-
     with PROGRESS_LOCK:
         for vid, st in PROGRESS.items():
             if st.get("status") in ("queued", "downloading"):
                 protected.add(vid)
-
     with PRECACHE_LOCK:
         protected.update(PRECACHE_PENDING)
-
     with CACHE_GUARD:
         files = list_cache_files()
         total = sum(size for _, size, _ in files)
         count = len(files)
         files.sort(key=lambda x: x[0])
-
         for mtime, size, path in files:
             if count <= MAX_CACHE_FILES and total <= MAX_CACHE_BYTES:
                 break
@@ -206,6 +434,7 @@ def cleanup_cache(exclude_path=None):
 
 
 def base_yt_opts():
+    detect_local_proxy()
     opts = {
         "quiet": True,
         "no_warnings": True,
@@ -215,18 +444,15 @@ def base_yt_opts():
         "retries": 0,
         "extractor_retries": 0,
         "geo_bypass": True,
-        "http_headers": {
-            "User-Agent": UA,
-        },
+        "http_headers": {"User-Agent": UA},
         "extractor_args": {
             "youtube": {
                 "player_client": ["ios", "visionos", "tv_simply", "android_vr"],
             }
         },
     }
-    proxy = os.environ.get("ALL_PROXY") or os.environ.get("HTTPS_PROXY") or os.environ.get("HTTP_PROXY")
-    if proxy:
-        opts["proxy"] = proxy
+    if PROXY_URL:
+        opts["proxy"] = PROXY_URL
     return opts
 
 
@@ -240,33 +466,33 @@ def extract_youtube_id(text):
 
 
 def diag_network():
+    detect_local_proxy()
     res = {
+        "proxy_url": PROXY_URL,
+        "socks_port": PROXY_SOCKS,
+        "http_proxy_port": PROXY_HTTP_LOCAL,
         "proxy_env": {
-            "ALL_PROXY": os.environ.get("ALL_PROXY"),
             "HTTPS_PROXY": os.environ.get("HTTPS_PROXY"),
-            "HTTP_PROXY": os.environ.get("HTTP_PROXY"),
         },
         "ip": None,
         "ip_error": None,
+        "https_youtube": None,
         "tcp": {},
     }
-
     try:
-        ctx = None
-        if os.environ.get("SSL_CERT_FILE"):
-            try:
-                ctx = ssl.create_default_context(cafile=os.environ.get("SSL_CERT_FILE"))
-            except Exception:
-                ctx = None
-        req = urllib.request.Request(
-            "https://api.ipify.org?format=json",
-            headers={"User-Agent": UA},
-        )
-        with urllib.request.urlopen(req, timeout=5, context=ctx) as resp:
+        req = urllib.request.Request("https://api.ipify.org?format=json", headers={"User-Agent": UA})
+        with urlopen_req(req, timeout=5) as resp:
             data = json.loads(resp.read().decode("utf-8", errors="ignore"))
             res["ip"] = data.get("ip")
     except Exception as e:
         res["ip_error"] = str(e)
+
+    try:
+        req = urllib.request.Request("https://www.youtube.com/robots.txt", headers={"User-Agent": UA})
+        with urlopen_req(req, timeout=5) as resp:
+            res["https_youtube"] = {"ok": True, "status": resp.status}
+    except Exception as e:
+        res["https_youtube"] = {"ok": False, "error": str(e)[:160]}
 
     for host, port in [
         ("www.youtube.com", 443),
@@ -276,17 +502,9 @@ def diag_network():
         t0 = time.time()
         try:
             with socket.create_connection((host, port), timeout=4):
-                res["tcp"][host] = {
-                    "ok": True,
-                    "ms": int((time.time() - t0) * 1000),
-                }
+                res["tcp"][host] = {"ok": True, "ms": int((time.time() - t0) * 1000)}
         except Exception as e:
-            res["tcp"][host] = {
-                "ok": False,
-                "error": str(e),
-                "ms": int((time.time() - t0) * 1000),
-            }
-
+            res["tcp"][host] = {"ok": False, "error": str(e), "ms": int((time.time() - t0) * 1000)}
     return res
 
 
@@ -297,21 +515,10 @@ def search_tracks_rutube(query, limit=8):
     )
     req = urllib.request.Request(
         url,
-        headers={
-            "User-Agent": UA,
-            "Accept": "application/json",
-            "Referer": "https://rutube.ru/",
-        },
+        headers={"User-Agent": UA, "Accept": "application/json", "Referer": "https://rutube.ru/"},
     )
-    ctx = None
-    try:
-        if os.environ.get("SSL_CERT_FILE"):
-            ctx = ssl.create_default_context(cafile=os.environ.get("SSL_CERT_FILE"))
-    except Exception:
-        ctx = None
-    with urllib.request.urlopen(req, timeout=5, context=ctx) as resp:
+    with urlopen_req(req, timeout=5) as resp:
         data = json.loads(resp.read().decode("utf-8", errors="ignore"))
-
     results = data.get("results") or data.get("video") or []
     out = []
     for v in results:
@@ -338,9 +545,8 @@ def search_tracks_youtube(query, limit=8):
     })
     with yt_dlp.YoutubeDL(opts) as ydl:
         info = ydl.extract_info(f"ytsearch{limit}:{query}", download=False)
-    entries = info.get("entries") or []
     out = []
-    for e in entries:
+    for e in (info.get("entries") or []):
         if not e or not e.get("id"):
             continue
         title = (e.get("title") or "Unknown").strip()
@@ -360,15 +566,12 @@ def search_tracks_youtube(query, limit=8):
 
 
 def search_tracks_soundcloud(query, limit=8):
-    opts_sc = {
-        "quiet": True,
-        "no_warnings": True,
+    opts_sc = base_yt_opts()
+    opts_sc.update({
         "extract_flat": True,
         "skip_download": True,
         "playlistend": limit,
-        "socket_timeout": 6,
-        "retries": 0,
-    }
+    })
     with yt_dlp.YoutubeDL(opts_sc) as ydl:
         info_sc = ydl.extract_info(f"scsearch{limit}:{query}", download=False)
     out_sc = []
@@ -405,17 +608,8 @@ def search_tracks_invidious(query, limit=8):
 
     def fetch_instance(base):
         url = f"{base}/api/v1/search?q={urllib.parse.quote(query)}&type=video&page=1"
-        req = urllib.request.Request(
-            url,
-            headers={"User-Agent": UA, "Accept": "application/json"},
-        )
-        ctx = None
-        try:
-            if os.environ.get("SSL_CERT_FILE"):
-                ctx = ssl.create_default_context(cafile=os.environ.get("SSL_CERT_FILE"))
-        except Exception:
-            ctx = None
-        with urllib.request.urlopen(req, timeout=4, context=ctx) as resp:
+        req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "application/json"})
+        with urlopen_req(req, timeout=4) as resp:
             data = json.loads(resp.read().decode("utf-8", errors="ignore"))
         if not isinstance(data, list):
             return []
@@ -442,11 +636,7 @@ def search_tracks_invidious(query, limit=8):
     last_err = None
     try:
         while futs and time.time() < deadline:
-            done, _ = wait(
-                list(futs.keys()),
-                timeout=max(0.1, deadline - time.time()),
-                return_when=FIRST_COMPLETED,
-            )
+            done, _ = wait(list(futs.keys()), timeout=max(0.1, deadline - time.time()), return_when=FIRST_COMPLETED)
             for fut in done:
                 futs.pop(fut, None)
                 try:
@@ -465,6 +655,7 @@ def search_tracks_invidious(query, limit=8):
 
 def search_tracks(query, limit=8):
     limit = max(1, min(20, int(limit)))
+    detect_local_proxy()
 
     vid = extract_youtube_id(query)
     if vid:
@@ -476,11 +667,7 @@ def search_tracks(query, limit=8):
         uploader = info.get("uploader") or info.get("channel")
         if uploader and uploader not in title:
             title = f"{uploader} — {title}"
-        return [{
-            "video_id": vid,
-            "title": title,
-            "duration": info.get("duration"),
-        }]
+        return [{"video_id": vid, "title": title, "duration": info.get("duration")}]
 
     preferred = [
         ("YouTube", search_tracks_youtube),
@@ -488,19 +675,13 @@ def search_tracks(query, limit=8):
         ("Invidious", search_tracks_invidious),
     ]
     errors = []
-
     ex = ThreadPoolExecutor(max_workers=4)
     pref_futs = {ex.submit(fn, query, limit): name for name, fn in preferred}
     rt_fut = ex.submit(search_tracks_rutube, query, limit)
-    deadline_pref = time.time() + 4.0
-
+    deadline_pref = time.time() + 5.0
     try:
         while pref_futs and time.time() < deadline_pref:
-            done, _ = wait(
-                list(pref_futs.keys()),
-                timeout=max(0.1, deadline_pref - time.time()),
-                return_when=FIRST_COMPLETED,
-            )
+            done, _ = wait(list(pref_futs.keys()), timeout=max(0.1, deadline_pref - time.time()), return_when=FIRST_COMPLETED)
             for fut in done:
                 name = pref_futs.pop(fut)
                 try:
@@ -512,8 +693,7 @@ def search_tracks(query, limit=8):
                 except Exception as e:
                     errors.append(f"{name}: {str(e)[:120]}")
 
-        # Если YouTube/SoundCloud/Invidious не успели — проверяем Rutube
-        rt_deadline = time.time() + 1.5
+        rt_deadline = time.time() + 2.0
         while not rt_fut.done() and time.time() < rt_deadline:
             time.sleep(0.05)
         if rt_fut.done():
@@ -525,7 +705,6 @@ def search_tracks(query, limit=8):
             except Exception as e:
                 errors.append(f"Rutube: {str(e)[:120]}")
 
-        # Дадим preferred ещё немного времени, если всё ещё висят
         for fut, name in list(pref_futs.items()):
             fut.cancel()
             errors.append(f"{name}: таймаут")
@@ -536,13 +715,13 @@ def search_tracks(query, limit=8):
 
 
 def resolve_media_info(video_id):
+    detect_local_proxy()
     vid = str(video_id)
     sc_url = decode_sc_id(vid)
     if sc_url:
         target_url = sc_url
     elif is_rt_id(vid):
-        rt_id = vid[3:]
-        target_url = f"https://rutube.ru/video/{rt_id}/"
+        target_url = f"https://rutube.ru/video/{vid[3:]}/"
     else:
         target_url = f"https://www.youtube.com/watch?v={vid}"
 
@@ -550,13 +729,11 @@ def resolve_media_info(video_id):
     opts["skip_download"] = True
     with yt_dlp.YoutubeDL(opts) as ydl:
         info = ydl.extract_info(target_url, download=False)
-
     if not info:
         return None
 
     formats = info.get("formats") or []
     candidates = []
-
     for f in formats:
         url = f.get("url")
         if not url:
@@ -566,7 +743,6 @@ def resolve_media_info(video_id):
             continue
         vcodec = (f.get("vcodec") or "none").lower()
         ext = (f.get("ext") or "mp4").lower()
-        is_audio_only = (vcodec == "none")
         headers = f.get("http_headers") or info.get("http_headers") or {"User-Agent": UA}
         candidates.append({
             "url": url,
@@ -577,7 +753,7 @@ def resolve_media_info(video_id):
             "height": f.get("height") or 9999,
             "filesize": f.get("filesize") or f.get("filesize_approx") or 0,
             "tbr": f.get("tbr") or 0,
-            "is_audio_only": is_audio_only,
+            "is_audio_only": (vcodec == "none"),
             "http_headers": headers,
         })
 
@@ -596,7 +772,6 @@ def resolve_media_info(video_id):
             "is_audio_only": (vcodec == "none"),
             "http_headers": info.get("http_headers") or {"User-Agent": UA},
         })
-
     if not candidates:
         return None
 
@@ -604,14 +779,7 @@ def resolve_media_info(video_id):
         ext_rank = 0 if c["ext"] in ("m4a", "mp3") else (1 if "mp4" in c["ext"] else 2)
         codec_rank = 0 if ("mp4a" in c["acodec"] or "aac" in c["acodec"] or "mp3" in c["acodec"]) else (1 if "opus" in c["acodec"] else 2)
         fs = c["filesize"] if c["filesize"] else 10 ** 12
-        return (
-            0 if c["is_audio_only"] else 1,
-            codec_rank,
-            ext_rank,
-            c["height"],
-            fs,
-            c["tbr"],
-        )
+        return (0 if c["is_audio_only"] else 1, codec_rank, ext_rank, c["height"], fs, c["tbr"])
 
     candidates.sort(key=sort_key)
     chosen = candidates[0]
@@ -621,23 +789,15 @@ def resolve_media_info(video_id):
 
 def build_ffmpeg_input_args(info):
     headers = info.get("http_headers") or {}
-    args = []
-    ua = headers.get("User-Agent") or UA
-    args += ["-user_agent", ua]
-
+    args = ["-user_agent", headers.get("User-Agent") or UA]
     referer = headers.get("Referer")
     if referer:
         args += ["-referer", referer]
-
-    skip = {"user-agent", "referer"}
-    extra = "".join(
-        f"{k}: {v}\r\n"
-        for k, v in headers.items()
-        if k.lower() not in skip and v
-    )
+    extra = "".join(f"{k}: {v}\r\n" for k, v in headers.items() if k.lower() not in ("user-agent", "referer") and v)
     if extra:
         args += ["-headers", extra]
-
+    if PROXY_URL:
+        args += ["-http_proxy", PROXY_URL]
     return args
 
 
@@ -645,41 +805,22 @@ def run_ffmpeg(job, info, copy_audio=True):
     url = info["url"]
     acodec = (info.get("acodec") or "").lower()
     ext = (info.get("ext") or "").lower()
-
     can_copy = copy_audio and (ext == "m4a" or "mp4a" in acodec or "aac" in acodec) and "opus" not in acodec
-
-    if can_copy:
-        audio_args = ["-c:a", "copy"]
-    else:
-        audio_args = ["-c:a", "aac", "-b:a", "128k", "-ac", "2", "-ar", "44100"]
-
+    audio_args = ["-c:a", "copy"] if can_copy else ["-c:a", "aac", "-b:a", "128k", "-ac", "2", "-ar", "44100"]
     safe_remove(job.frag_path)
-
     cmd = [
         FFMPEG_BIN or "ffmpeg",
-        "-hide_banner", "-loglevel", "error", "-nostats",
-        "-progress", "pipe:2",
+        "-hide_banner", "-loglevel", "error", "-nostats", "-progress", "pipe:2",
         *build_ffmpeg_input_args(info),
         "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "2",
         "-rw_timeout", "20000000",
-        "-i", url,
-        "-vn", "-sn", "-dn",
-        *audio_args,
+        "-i", url, "-vn", "-sn", "-dn", *audio_args,
         "-movflags", "frag_keyframe+empty_moov+default_base_moof",
-        "-frag_duration", "500000",
-        "-flush_packets", "1",
+        "-frag_duration", "500000", "-flush_packets", "1",
         "-f", "mp4", "-y", job.frag_path,
     ]
-
-    proc = subprocess.Popen(
-        cmd,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
-        text=True,
-        bufsize=1,
-    )
+    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, bufsize=1)
     job.process = proc
-
     err_lines = []
     duration = info.get("duration") or 0
     with JOBS_LOCK:
@@ -688,7 +829,6 @@ def run_ffmpeg(job, info, copy_audio=True):
     set_progress(job.video_id, "downloading", 0, duration=duration)
     with job.cond:
         job.cond.notify_all()
-
     try:
         for line in proc.stderr:
             line = line.strip()
@@ -698,8 +838,7 @@ def run_ffmpeg(job, info, copy_audio=True):
                 k, v = line.split("=", 1)
                 if k in ("out_time_us", "out_time_ms"):
                     try:
-                        us = int(v)
-                        sec = us / 1_000_000.0
+                        sec = int(v) / 1_000_000.0
                         if duration > 0:
                             pct = min(98, max(0, int(sec / duration * 100)))
                             if pct > job.percent:
@@ -716,7 +855,6 @@ def run_ffmpeg(job, info, copy_audio=True):
     finally:
         rc = proc.wait()
         job.process = None
-
     if rc != 0 or not os.path.exists(job.frag_path) or os.path.getsize(job.frag_path) < 2000:
         msg = " | ".join(err_lines[-5:]) if err_lines else f"ffmpeg rc={rc}"
         raise RuntimeError(msg)
@@ -728,14 +866,11 @@ def run_job(job):
         set_progress(video_id, "queued", 0)
         with JOBS_LOCK:
             job.status = "resolving"
-
         info = resolve_media_info(video_id)
         if not info:
             raise RuntimeError("Не удалось получить ссылку на аудио")
-
         job.duration = info.get("duration") or 0
         set_progress(video_id, "downloading", 0, duration=job.duration)
-
         try:
             run_ffmpeg(job, info, copy_audio=True)
         except Exception as e1:
@@ -753,19 +888,10 @@ def run_job(job):
         tmp_final = final_path + ".remux.m4a"
         try:
             remux_cmd = [
-                FFMPEG_BIN or "ffmpeg",
-                "-hide_banner", "-loglevel", "error", "-y",
-                "-i", job.frag_path,
-                "-c", "copy",
-                "-movflags", "+faststart",
-                tmp_final,
+                FFMPEG_BIN or "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+                "-i", job.frag_path, "-c", "copy", "-movflags", "+faststart", tmp_final,
             ]
-            r = subprocess.run(
-                remux_cmd,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=60,
-            )
+            r = subprocess.run(remux_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
             if r.returncode == 0 and os.path.exists(tmp_final) and os.path.getsize(tmp_final) > 2000:
                 os.replace(tmp_final, final_path)
             else:
@@ -780,7 +906,6 @@ def run_job(job):
 
         if os.path.exists(job.frag_path):
             threading.Timer(120, lambda p=job.frag_path: safe_remove(p)).start()
-
         job.final_path = final_path
         with JOBS_LOCK:
             job.status = "done"
@@ -812,7 +937,6 @@ def get_or_start_job(video_id):
             return job
         job = MediaJob(video_id)
         JOBS[video_id] = job
-
     t = threading.Thread(target=run_job, args=(job,), daemon=True)
     t.start()
     return job
@@ -827,19 +951,16 @@ def ensure_cached(video_id):
         if not st or st.get("status") != "downloading":
             set_progress(video_id, "done", 100)
         return fp, mime
-
     job = get_or_start_job(video_id)
     with job.cond:
         while not job.done:
             job.cond.wait(timeout=0.5)
-
     fp, mime = find_cached(video_id)
     if fp:
         touch_file(fp)
         set_progress(video_id, "done", 100, duration=job.duration)
         cleanup_cache(exclude_path=fp)
         return fp, mime
-
     raise RuntimeError(job.error or "Не удалось получить аудио")
 
 
@@ -850,22 +971,18 @@ def precache_ids(ids):
         if not vid or vid in seen or not re.match(r"^[A-Za-z0-9_-]+$", vid):
             continue
         seen.add(vid)
-
         fp, _ = find_cached(vid)
         if fp:
             touch_file(fp)
             set_progress(vid, "done", 100)
             continue
-
         st = get_progress(vid)
         if st and st.get("status") in ("queued", "downloading"):
             continue
-
         with PRECACHE_LOCK:
             if vid in PRECACHE_PENDING:
                 continue
             PRECACHE_PENDING.add(vid)
-
         set_progress(vid, "queued", 0)
         PRECACHE_QUEUE.put(vid)
 
@@ -939,13 +1056,11 @@ class Handler(BaseHTTPRequestHandler):
         except OSError:
             self.send_error(404, "file not found")
             return
-
         with f:
             size = os.fstat(f.fileno()).st_size
             start = 0
             end = size - 1
             status = 200
-
             rng = self.headers.get("Range")
             if rng:
                 m = re.match(r"bytes=(\d*)-(\d*)", rng)
@@ -960,7 +1075,6 @@ class Handler(BaseHTTPRequestHandler):
                         self.end_headers()
                         return
                     status = 206
-
             length = end - start + 1
             self.send_response(status)
             self.send_cors()
@@ -970,7 +1084,6 @@ class Handler(BaseHTTPRequestHandler):
             if status == 206:
                 self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
             self.end_headers()
-
             f.seek(start)
             remaining = length
             while remaining > 0:
@@ -995,7 +1108,6 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self.send_error(404, "audio not ready")
             return
-
         self.close_connection = True
         self.send_response(200)
         self.send_cors()
@@ -1005,7 +1117,6 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Accept-Ranges", "none")
         self.send_header("Connection", "close")
         self.end_headers()
-
         pos = 0
         try:
             while True:
@@ -1013,7 +1124,6 @@ class Handler(BaseHTTPRequestHandler):
                     size = os.fstat(f.fileno()).st_size
                 except OSError:
                     break
-
                 if pos < size:
                     f.seek(pos)
                     while pos < size:
@@ -1028,18 +1138,14 @@ class Handler(BaseHTTPRequestHandler):
                         size = os.fstat(f.fileno()).st_size
                     except OSError:
                         break
-
                 with JOBS_LOCK:
                     done = job.done
                     err = job.error
-
                 if err and pos >= size:
                     break
                 if done and pos >= size:
                     break
-
                 time.sleep(0.05)
-
             try:
                 self.wfile.write(b"0\r\n\r\n")
                 self.wfile.flush()
@@ -1056,15 +1162,12 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
-
         if path == "/ping":
             self.send_json(200, {"ok": True})
             return
-
         if path == "/diag":
             self.send_json(200, diag_network())
             return
-
         if path == "/icon.svg":
             svg = (
                 '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">'
@@ -1079,7 +1182,6 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(svg)
             return
-
         if path in ("/", "/index.html"):
             fp = os.path.join(BASE_DIR, "index.html")
             if not os.path.exists(fp):
@@ -1093,7 +1195,6 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(data)
             return
-
         if path == "/progress":
             qs = urllib.parse.parse_qs(parsed.query)
             ids_raw = qs.get("ids", [""])[0]
@@ -1112,24 +1213,15 @@ class Handler(BaseHTTPRequestHandler):
                         set_progress(vid, "done", 100, duration=dur or None)
                         out[vid] = {"status": "done", "percent": 100, "duration": dur}
                     else:
-                        out[vid] = {
-                            "status": st.get("status"),
-                            "percent": st.get("percent", 0),
-                            "duration": dur or st.get("duration", 0),
-                        }
+                        out[vid] = {"status": st.get("status"), "percent": st.get("percent", 0), "duration": dur or st.get("duration", 0)}
                 else:
                     st = get_progress(vid)
                     if st:
-                        out[vid] = {
-                            "status": st.get("status"),
-                            "percent": st.get("percent", 0),
-                            "duration": dur or st.get("duration", 0),
-                        }
+                        out[vid] = {"status": st.get("status"), "percent": st.get("percent", 0), "duration": dur or st.get("duration", 0)}
                     else:
                         out[vid] = {"status": "idle", "percent": 0, "duration": 0}
             self.send_json(200, out)
             return
-
         m_cache = re.match(r"^/cache-audio/([A-Za-z0-9_-]+)", path)
         if m_cache:
             video_id = m_cache.group(1)
@@ -1142,20 +1234,16 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self.serve_file(fp, mime)
             return
-
         m = re.match(r"^/stream/([A-Za-z0-9_-]+)", path)
         if m:
             video_id = m.group(1)
-
             fp, mime = find_cached(video_id)
             if fp:
                 touch_file(fp)
                 set_progress(video_id, "done", 100)
                 self.serve_file(fp, mime)
                 return
-
             job = get_or_start_job(video_id)
-
             deadline = time.time() + 45
             while time.time() < deadline:
                 fp, mime = find_cached(video_id)
@@ -1163,11 +1251,9 @@ class Handler(BaseHTTPRequestHandler):
                     touch_file(fp)
                     self.serve_file(fp, mime)
                     return
-
                 with JOBS_LOCK:
                     done = job.done
                     err = job.error
-
                 if done:
                     fp, mime = find_cached(video_id)
                     if fp:
@@ -1175,39 +1261,32 @@ class Handler(BaseHTTPRequestHandler):
                         self.serve_file(fp, mime)
                         return
                     break
-
                 if err:
                     self.send_error(500, err)
                     return
-
                 try:
                     if os.path.exists(job.frag_path) and os.path.getsize(job.frag_path) >= 16384:
                         break
                 except OSError:
                     pass
                 time.sleep(0.05)
-
             fp, mime = find_cached(video_id)
             if fp:
                 touch_file(fp)
                 self.serve_file(fp, mime)
                 return
-
             if job.error and not os.path.exists(job.frag_path):
                 self.send_error(500, job.error)
                 return
-
             if not os.path.exists(job.frag_path):
                 self.send_error(504, "Таймаут ожидания аудио")
                 return
-
             rng = self.headers.get("Range")
             range_start = 0
             if rng:
                 rm = re.match(r"bytes=(\d*)-", rng)
                 if rm and rm.group(1):
                     range_start = int(rm.group(1))
-
             if range_start > 0 and not job.done:
                 deadline2 = time.time() + 60
                 with job.cond:
@@ -1218,11 +1297,9 @@ class Handler(BaseHTTPRequestHandler):
                     touch_file(fp)
                     self.serve_file(fp, mime)
                     return
-
             print(f"[STREAM] progressive {video_id}", flush=True)
             self.serve_progressive(job)
             return
-
         self.send_error(404)
 
     def do_POST(self):
@@ -1230,7 +1307,6 @@ class Handler(BaseHTTPRequestHandler):
         path = parsed.path
         length = int(self.headers.get("Content-Length", "0"))
         body = self.rfile.read(length) if length else b""
-
         if path == "/search":
             try:
                 payload = json.loads(body.decode("utf-8"))
@@ -1244,7 +1320,6 @@ class Handler(BaseHTTPRequestHandler):
                 traceback.print_exc()
                 self.send_json(500, {"error": str(e)})
             return
-
         if path == "/precache":
             try:
                 payload = json.loads(body.decode("utf-8")) if body else {}
@@ -1257,15 +1332,15 @@ class Handler(BaseHTTPRequestHandler):
                 traceback.print_exc()
                 self.send_json(500, {"error": str(e)})
             return
-
         self.send_error(404)
 
 
 if __name__ == "__main__":
+    detect_local_proxy(force=True)
     _wl = acquire_wakelock()
     cleanup_cache()
     for _ in range(PRECACHE_WORKERS):
         threading.Thread(target=precache_worker, daemon=True).start()
     print(f"Pocket Auto-DJ запущен: http://localhost:{PORT}", flush=True)
-    print(f"FFmpeg: {'да' if HAS_FFMPEG else 'нет'}, кэш: {CACHE_DIR}", flush=True)
+    print(f"FFmpeg: {'да' if HAS_FFMPEG else 'нет'}, proxy: {PROXY_URL}, кэш: {CACHE_DIR}", flush=True)
     Server(("0.0.0.0", PORT), Handler).serve_forever()
