@@ -12,14 +12,14 @@ import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-import yt_dlp
-
 try:
     import certifi
-    os.environ.setdefault('SSL_CERT_FILE', certifi.where())
-    os.environ.setdefault('REQUESTS_CA_BUNDLE', certifi.where())
+    os.environ.setdefault("SSL_CERT_FILE", certifi.where())
+    os.environ.setdefault("REQUESTS_CA_BUNDLE", certifi.where())
 except Exception:
     pass
+
+import yt_dlp
 
 socket.setdefaulttimeout(20)
 
@@ -32,7 +32,8 @@ MAX_CACHE_FILES = 30
 MAX_CACHE_BYTES = 300 * 1024 * 1024
 MIN_DELETE_AGE_SEC = 1800
 
-UA = "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120.0 Mobile Safari/537.36"
+UA = "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
+
 FFMPEG_BIN = shutil.which("ffmpeg")
 if not FFMPEG_BIN:
     for _cand in ("ffmpeg.bin", "ffmpeg"):
@@ -81,12 +82,14 @@ class MediaJob:
         self.duration = 0
 
 
-def set_progress(video_id, status, percent=0, message=""):
+def set_progress(video_id, status, percent=0, message="", duration=None):
     with PROGRESS_LOCK:
+        prev = PROGRESS.get(str(video_id), {})
         PROGRESS[str(video_id)] = {
             "status": status,
             "percent": max(0, min(100, int(percent))),
             "message": message,
+            "duration": duration if duration is not None else prev.get("duration", 0),
             "ts": time.time(),
         }
 
@@ -174,33 +177,85 @@ def cleanup_cache(exclude_path=None):
                 pass
 
 
+def base_yt_opts():
+    opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": True,
+        "nocheckcertificate": True,
+        "socket_timeout": 20,
+        "retries": 2,
+        "geo_bypass": True,
+        "http_headers": {
+            "User-Agent": UA,
+        },
+        "extractor_args": {
+            "youtube": {
+                # Клиенты без обязательного JS-challenge для WebView/APK
+                "player_client": ["android_vr", "ios", "tv_simply", "tv"],
+            }
+        },
+    }
+    # Если в окружении есть прокси (на случай локального прокси INCY)
+    proxy = os.environ.get("ALL_PROXY") or os.environ.get("HTTPS_PROXY") or os.environ.get("HTTP_PROXY")
+    if proxy:
+        opts["proxy"] = proxy
+    return opts
+
+
+def extract_youtube_id(text):
+    m = re.search(r"(?:v=|youtu\.be/|shorts/|embed/)([A-Za-z0-9_-]{11})", text)
+    if m:
+        return m.group(1)
+    if re.fullmatch(r"[A-Za-z0-9_-]{11}", text):
+        return text
+    return None
+
+
 def search_tracks(query, limit=8):
     limit = max(1, min(20, int(limit)))
-    url = (
-        "https://rutube.ru/api/search/video/"
-        f"?query={urllib.parse.quote(query)}&limit={limit}"
-    )
-    req = urllib.request.Request(
-        url,
-        headers={
-            "User-Agent": UA,
-            "Accept": "application/json",
-            "Referer": "https://rutube.ru/",
-        },
-    )
-    with urllib.request.urlopen(req, timeout=15) as resp:
-        data = json.loads(resp.read().decode("utf-8", errors="ignore"))
 
-    results = data.get("results") or data.get("video") or []
+    vid = extract_youtube_id(query)
+    if vid:
+        opts = base_yt_opts()
+        opts["skip_download"] = True
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(f"https://www.youtube.com/watch?v={vid}", download=False)
+            title = info.get("title") or vid
+            uploader = info.get("uploader") or info.get("channel")
+            if uploader:
+                title = f"{uploader} — {title}"
+            return [{
+                "video_id": vid,
+                "title": title,
+                "duration": info.get("duration"),
+            }]
+        except Exception as e:
+            print(f"[SEARCH] direct video error: {e}", flush=True)
+            raise RuntimeError(f"YouTube: {e}")
+
+    opts = base_yt_opts()
+    opts.update({
+        "extract_flat": True,
+        "skip_download": True,
+        "playlistend": limit,
+    })
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(f"ytsearch{limit}:{query}", download=False)
+
     out = []
-    for v in results:
-        vid = v.get("id")
-        if not vid:
+    for e in (info.get("entries") or []):
+        if not e or not e.get("id"):
             continue
+        title = (e.get("title") or "Unknown").strip()
+        uploader = e.get("uploader") or e.get("channel")
+        if uploader and uploader not in title:
+            title = f"{uploader} — {title}"
         out.append({
-            "video_id": str(vid),
-            "title": (v.get("title") or "Unknown").strip(),
-            "duration": v.get("duration"),
+            "video_id": str(e["id"]),
+            "title": title,
+            "duration": e.get("duration"),
         })
         if len(out) >= limit:
             break
@@ -208,22 +263,11 @@ def search_tracks(query, limit=8):
 
 
 def resolve_media_info(video_id):
-    opts = {
-        "quiet": True,
-        "no_warnings": True,
-        "skip_download": True,
-        "noplaylist": True,
-        "nocheckcertificate": True,
-        "socket_timeout": 20,
-        "retries": 2,
-        "http_headers": {
-            "User-Agent": UA,
-            "Referer": "https://rutube.ru/",
-        },
-    }
+    opts = base_yt_opts()
+    opts["skip_download"] = True
     with yt_dlp.YoutubeDL(opts) as ydl:
         info = ydl.extract_info(
-            f"https://rutube.ru/video/{video_id}/", download=False
+            f"https://www.youtube.com/watch?v={video_id}", download=False
         )
 
     if not info:
@@ -233,45 +277,61 @@ def resolve_media_info(video_id):
     candidates = []
 
     for f in formats:
-        if not f.get("url"):
+        url = f.get("url")
+        if not url:
             continue
-        if f.get("acodec") == "none":
+        acodec = (f.get("acodec") or "none").lower()
+        if acodec == "none":
             continue
-        vcodec = f.get("vcodec") or "none"
+        vcodec = (f.get("vcodec") or "none").lower()
+        ext = (f.get("ext") or "mp4").lower()
         is_audio_only = (vcodec == "none")
-        height = f.get("height") or 9999
-        filesize = f.get("filesize") or f.get("filesize_approx") or 0
+        headers = f.get("http_headers") or info.get("http_headers") or {"User-Agent": UA}
         candidates.append({
-            "url": f["url"],
+            "url": url,
             "protocol": f.get("protocol") or "",
-            "acodec": (f.get("acodec") or "").lower(),
+            "acodec": acodec,
             "vcodec": vcodec,
-            "ext": f.get("ext") or "mp4",
-            "height": height,
-            "filesize": filesize,
+            "ext": ext,
+            "height": f.get("height") or 9999,
+            "filesize": f.get("filesize") or f.get("filesize_approx") or 0,
             "tbr": f.get("tbr") or 0,
             "is_audio_only": is_audio_only,
+            "http_headers": headers,
         })
 
     if not candidates and info.get("url"):
+        acodec = (info.get("acodec") or "none").lower()
+        vcodec = (info.get("vcodec") or "none").lower()
         candidates.append({
             "url": info["url"],
             "protocol": info.get("protocol") or "",
-            "acodec": (info.get("acodec") or "").lower(),
-            "vcodec": info.get("vcodec") or "none",
-            "ext": info.get("ext") or "mp4",
+            "acodec": acodec,
+            "vcodec": vcodec,
+            "ext": (info.get("ext") or "mp4").lower(),
             "height": info.get("height") or 9999,
             "filesize": info.get("filesize") or 0,
             "tbr": info.get("tbr") or 0,
-            "is_audio_only": (info.get("vcodec") == "none"),
+            "is_audio_only": (vcodec == "none"),
+            "http_headers": info.get("http_headers") or {"User-Agent": UA},
         })
 
     if not candidates:
         return None
 
     def sort_key(c):
+        # Приоритет: аудио-only; m4a/AAC; меньший размер; без видео
+        ext_rank = 0 if c["ext"] == "m4a" else (1 if "mp4" in c["ext"] else 2)
+        codec_rank = 0 if ("mp4a" in c["acodec"] or "aac" in c["acodec"]) else (1 if "opus" in c["acodec"] else 2)
         fs = c["filesize"] if c["filesize"] else 10 ** 12
-        return (0 if c["is_audio_only"] else 1, c["height"], fs, c["tbr"])
+        return (
+            0 if c["is_audio_only"] else 1,
+            codec_rank,
+            ext_rank,
+            c["height"],
+            fs,
+            c["tbr"],
+        )
 
     candidates.sort(key=sort_key)
     chosen = candidates[0]
@@ -279,11 +339,36 @@ def resolve_media_info(video_id):
     return chosen
 
 
+def build_ffmpeg_input_args(info):
+    headers = info.get("http_headers") or {}
+    args = []
+    ua = headers.get("User-Agent") or UA
+    args += ["-user_agent", ua]
+
+    referer = headers.get("Referer")
+    if referer:
+        args += ["-referer", referer]
+
+    skip = {"user-agent", "referer"}
+    extra = "".join(
+        f"{k}: {v}\r\n"
+        for k, v in headers.items()
+        if k.lower() not in skip and v
+    )
+    if extra:
+        args += ["-headers", extra]
+
+    return args
+
+
 def run_ffmpeg(job, info, copy_audio=True):
     url = info["url"]
-    acodec = info.get("acodec") or ""
+    acodec = (info.get("acodec") or "").lower()
+    ext = (info.get("ext") or "").lower()
 
-    if copy_audio and ("aac" in acodec or "mp4a" in acodec):
+    can_copy = copy_audio and (ext == "m4a" or "mp4a" in acodec or "aac" in acodec) and "opus" not in acodec
+
+    if can_copy:
         audio_args = ["-c:a", "copy"]
     else:
         audio_args = ["-c:a", "aac", "-b:a", "128k", "-ac", "2", "-ar", "44100"]
@@ -291,11 +376,10 @@ def run_ffmpeg(job, info, copy_audio=True):
     safe_remove(job.frag_path)
 
     cmd = [
-        (FFMPEG_BIN or "ffmpeg"), "-hide_banner", "-loglevel", "error", "-nostats",
+        FFMPEG_BIN or "ffmpeg",
+        "-hide_banner", "-loglevel", "error", "-nostats",
         "-progress", "pipe:2",
-        "-user_agent", UA,
-        "-referer", "https://rutube.ru/",
-        "-headers", "Origin: https://rutube.ru\r\n",
+        *build_ffmpeg_input_args(info),
         "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "2",
         "-rw_timeout", "20000000",
         "-i", url,
@@ -321,7 +405,7 @@ def run_ffmpeg(job, info, copy_audio=True):
     with JOBS_LOCK:
         job.status = "downloading"
         job.percent = 0
-    set_progress(job.video_id, "downloading", 0)
+    set_progress(job.video_id, "downloading", 0, duration=duration)
     with job.cond:
         job.cond.notify_all()
 
@@ -340,7 +424,7 @@ def run_ffmpeg(job, info, copy_audio=True):
                             pct = min(98, max(0, int(sec / duration * 100)))
                             if pct > job.percent:
                                 job.percent = pct
-                                set_progress(job.video_id, "downloading", pct)
+                                set_progress(job.video_id, "downloading", pct, duration=duration)
                                 with job.cond:
                                     job.cond.notify_all()
                     except ValueError:
@@ -367,22 +451,31 @@ def run_job(job):
 
         info = resolve_media_info(video_id)
         if not info:
-            raise RuntimeError("Не удалось получить ссылку на Rutube")
+            raise RuntimeError("Не удалось получить ссылку на YouTube")
 
         job.duration = info.get("duration") or 0
+        set_progress(video_id, "downloading", 0, duration=job.duration)
 
         try:
             run_ffmpeg(job, info, copy_audio=True)
         except Exception as e1:
-            print(f"[JOB] copy failed {video_id}: {e1}", flush=True)
-            run_ffmpeg(job, info, copy_audio=False)
+            print(f"[JOB] first try failed {video_id}: {e1}", flush=True)
+            # Переспросим свежий URL (ссылки YouTube быстро протухают) и попробуем перекодировать
+            try:
+                info2 = resolve_media_info(video_id)
+                if info2:
+                    run_ffmpeg(job, info2, copy_audio=False)
+                else:
+                    raise e1
+            except Exception as e2:
+                raise RuntimeError(f"{e1}; retry: {e2}")
 
         final_path = os.path.join(CACHE_DIR, f"{video_id}.m4a")
         tmp_final = final_path + ".remux.m4a"
-        remux_ok = False
         try:
             remux_cmd = [
-                (FFMPEG_BIN or "ffmpeg"), "-hide_banner", "-loglevel", "error", "-y",
+                FFMPEG_BIN or "ffmpeg",
+                "-hide_banner", "-loglevel", "error", "-y",
                 "-i", job.frag_path,
                 "-c", "copy",
                 "-movflags", "+faststart",
@@ -396,7 +489,6 @@ def run_job(job):
             )
             if r.returncode == 0 and os.path.exists(tmp_final) and os.path.getsize(tmp_final) > 2000:
                 os.replace(tmp_final, final_path)
-                remux_ok = True
             else:
                 raise RuntimeError("remux failed")
         except Exception as e:
@@ -417,7 +509,7 @@ def run_job(job):
             job.done = True
             job.error = None
             job.cond.notify_all()
-        set_progress(video_id, "done", 100)
+        set_progress(video_id, "done", 100, duration=job.duration)
         print(f"[JOB] готово {video_id}: {final_path} ({os.path.getsize(final_path)} байт)", flush=True)
     except Exception as e:
         traceback.print_exc()
@@ -426,7 +518,7 @@ def run_job(job):
             job.error = str(e)
             job.done = True
             job.cond.notify_all()
-        set_progress(video_id, "error", 0, str(e))
+        set_progress(video_id, "error", 0, str(e), duration=job.duration)
         safe_remove(job.frag_path)
 
 
@@ -465,7 +557,7 @@ def ensure_cached(video_id):
     fp, mime = find_cached(video_id)
     if fp:
         touch_file(fp)
-        set_progress(video_id, "done", 100)
+        set_progress(video_id, "done", 100, duration=job.duration)
         cleanup_cache(exclude_path=fp)
         return fp, mime
 
@@ -510,7 +602,6 @@ def precache_worker():
             with PRECACHE_LOCK:
                 PRECACHE_PENDING.discard(vid)
             PRECACHE_QUEUE.task_done()
-
 
 
 def acquire_wakelock():
@@ -729,20 +820,30 @@ class Handler(BaseHTTPRequestHandler):
                 if not re.match(r"^[A-Za-z0-9_-]+$", vid):
                     continue
                 fp, _ = find_cached(vid)
+                job = JOBS.get(vid)
+                dur = job.duration if job else 0
                 if fp:
                     touch_file(fp)
                     st = get_progress(vid)
                     if not st or st.get("status") != "downloading":
-                        set_progress(vid, "done", 100)
-                        out[vid] = {"status": "done", "percent": 100}
+                        set_progress(vid, "done", 100, duration=dur or None)
+                        out[vid] = {"status": "done", "percent": 100, "duration": dur}
                     else:
-                        out[vid] = st
+                        out[vid] = {
+                            "status": st.get("status"),
+                            "percent": st.get("percent", 0),
+                            "duration": dur or st.get("duration", 0),
+                        }
                 else:
                     st = get_progress(vid)
                     if st:
-                        out[vid] = {k: st[k] for k in ("status", "percent") if k in st}
+                        out[vid] = {
+                            "status": st.get("status"),
+                            "percent": st.get("percent", 0),
+                            "duration": dur or st.get("duration", 0),
+                        }
                     else:
-                        out[vid] = {"status": "idle", "percent": 0}
+                        out[vid] = {"status": "idle", "percent": 0, "duration": 0}
             self.send_json(200, out)
             return
 
@@ -772,7 +873,7 @@ class Handler(BaseHTTPRequestHandler):
 
             job = get_or_start_job(video_id)
 
-            deadline = time.time() + 30
+            deadline = time.time() + 45
             while time.time() < deadline:
                 fp, mime = find_cached(video_id)
                 if fp:
@@ -852,7 +953,7 @@ class Handler(BaseHTTPRequestHandler):
                 payload = json.loads(body.decode("utf-8"))
                 query = payload.get("query", "").strip()
                 limit = int(payload.get("limit", 8))
-                print(f"[SEARCH] Rutube: {query!r}", flush=True)
+                print(f"[SEARCH] YouTube: {query!r}", flush=True)
                 tracks = search_tracks(query, limit)
                 print(f"[SEARCH] найдено: {len(tracks)}", flush=True)
                 self.send_json(200, tracks)
@@ -882,6 +983,7 @@ if __name__ == "__main__":
     cleanup_cache()
     for _ in range(PRECACHE_WORKERS):
         threading.Thread(target=precache_worker, daemon=True).start()
-    print(f"Pocket Auto-DJ (Rutube) запущен: http://localhost:{PORT}", flush=True)
+    print(f"Pocket Auto-DJ (YouTube) запущен: http://localhost:{PORT}", flush=True)
     print(f"FFmpeg: {'да' if HAS_FFMPEG else 'нет'}, кэш: {CACHE_DIR}", flush=True)
     Server(("0.0.0.0", PORT), Handler).serve_forever()
+EOF
