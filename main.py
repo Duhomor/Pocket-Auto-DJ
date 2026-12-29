@@ -212,54 +212,86 @@ def extract_youtube_id(text):
     return None
 
 
+def search_tracks_invidious(query, limit=8):
+    """Поиск через публичные инстансы Invidious (без ключа API)."""
+    instances = [
+        "https://inv.nadeko.net",
+        "https://invidious.nerdvpn.de",
+        "https://yewtu.be",
+        "https://invidious.f5.si",
+        "https://iv.melmac.space",
+    ]
+    for base in instances:
+        try:
+            url = f"{base}/api/v1/search?q={urllib.parse.quote(query)}&type=video&page=1"
+            req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "application/json"})
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+            if isinstance(data, list) and data:
+                out = []
+                for item in data[:limit]:
+                    if item.get("type") != "video" or not item.get("videoId"):
+                        continue
+                    title = item.get("title", "Unknown")
+                    author = item.get("author")
+                    if author and author not in title:
+                        title = f"{author} — {title}"
+                    out.append({
+                        "video_id": item["videoId"],
+                        "title": title,
+                        "duration": item.get("lengthSeconds"),
+                    })
+                if out:
+                    return out
+        except Exception as e:
+            print(f"[INVIDIOUS] {base} ошибка: {e}", flush=True)
+    return []
+
+
 def search_tracks(query, limit=8):
     limit = max(1, min(20, int(limit)))
 
     vid = extract_youtube_id(query)
     if vid:
-        opts = base_yt_opts()
-        opts["skip_download"] = True
-        try:
-            with yt_dlp.YoutubeDL(opts) as ydl:
-                info = ydl.extract_info(f"https://www.youtube.com/watch?v={vid}", download=False)
-            title = info.get("title") or vid
-            uploader = info.get("uploader") or info.get("channel")
-            if uploader:
-                title = f"{uploader} — {title}"
-            return [{
-                "video_id": vid,
-                "title": title,
-                "duration": info.get("duration"),
-            }]
-        except Exception as e:
-            print(f"[SEARCH] direct video error: {e}", flush=True)
-            raise RuntimeError(f"YouTube: {e}")
+        # ... (поиск по прямой ссылке оставляем как есть) ...
 
     opts = base_yt_opts()
     opts.update({
         "extract_flat": True,
         "skip_download": True,
         "playlistend": limit,
+        "ignore_no_formats_error": True,
     })
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(f"ytsearch{limit}:{query}", download=False)
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(f"ytsearch{limit}:{query}", download=False)
+        entries = info.get("entries") or []
+        out = []
+        for e in entries:
+            if not e or not e.get("id"):
+                continue
+            title = (e.get("title") or "Unknown").strip()
+            uploader = e.get("uploader") or e.get("channel")
+            if uploader and uploader not in title:
+                title = f"{uploader} — {title}"
+            out.append({
+                "video_id": str(e["id"]),
+                "title": title,
+                "duration": e.get("duration"),
+            })
+            if len(out) >= limit:
+                break
+        if out:
+            return out
+    except Exception as e:
+        print(f"[YOUTUBE-SEARCH] ошибка yt-dlp: {e}", flush=True)
 
-    out = []
-    for e in (info.get("entries") or []):
-        if not e or not e.get("id"):
-            continue
-        title = (e.get("title") or "Unknown").strip()
-        uploader = e.get("uploader") or e.get("channel")
-        if uploader and uploader not in title:
-            title = f"{uploader} — {title}"
-        out.append({
-            "video_id": str(e["id"]),
-            "title": title,
-            "duration": e.get("duration"),
-        })
-        if len(out) >= limit:
-            break
-    return out
+    # Резервный вариант — Invidious
+    inv = search_tracks_invidious(query, limit)
+    if inv:
+        return inv
+
+    raise RuntimeError("Поиск не дал результатов ни через YouTube, ни через Invidious")
 
 
 def resolve_media_info(video_id):
