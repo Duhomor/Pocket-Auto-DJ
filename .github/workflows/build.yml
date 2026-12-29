@@ -108,27 +108,27 @@ jobs:
           set -e
           SDK_ROOT="$HOME/.buildozer/android/platform/android-sdk"
           CMDLINE_DIR="$SDK_ROOT/cmdline-tools/latest"
-          mkdir -p "$CMDLINE_DIR"
-
-          # Скачиваем command line tools
-          wget -q https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip -O /tmp/cmdline-tools.zip
-          unzip -q /tmp/cmdline-tools.zip -d /tmp/cmdline-tools-tmp
-          mv /tmp/cmdline-tools-tmp/cmdline-tools/* "$CMDLINE_DIR/"
-          rm -rf /tmp/cmdline-tools-tmp /tmp/cmdline-tools.zip
-
           SDKMANAGER="$CMDLINE_DIR/bin/sdkmanager"
-          chmod +x "$SDKMANAGER"
 
-          # Принимаем лицензии
+          # Если sdkmanager уже установлен — не скачиваем заново
+          if [ ! -x "$SDKMANAGER" ]; then
+            rm -rf "$SDK_ROOT/cmdline-tools" "$SDK_ROOT/tools"
+            mkdir -p "$CMDLINE_DIR"
+
+            wget -q https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip -O /tmp/cmdline-tools.zip
+            unzip -q /tmp/cmdline-tools.zip -d /tmp/cmdline-tools-tmp
+            cp -r /tmp/cmdline-tools-tmp/cmdline-tools/* "$CMDLINE_DIR/"
+            rm -rf /tmp/cmdline-tools-tmp /tmp/cmdline-tools.zip
+            chmod +x "$SDKMANAGER"
+          fi
+
           yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses > /dev/null || true
 
-          # Ставим build-tools, platform-tools и платформу под API 28
           yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" \
             "build-tools;37.0.0" \
             "platform-tools" \
             "platforms;android-28"
 
-          # Главный трюк: Buildozer ищет sdkmanager в tools/bin — делаем symlink
           ln -sfn "$CMDLINE_DIR" "$SDK_ROOT/tools"
 
       - name: Build APK with Buildozer
