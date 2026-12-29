@@ -2074,6 +2074,19 @@
       if (res.ok) {
         const data = await res.json();
         Object.assign(statuses, data);
+        for (const [id, st] of Object.entries(data)) {
+          if (st && st.duration > 0) {
+            if (currentTrack && String(currentTrack.video_id) === id && !currentTrack.duration) {
+              currentTrack.duration = st.duration;
+            }
+            for (const t of upNext) {
+              if (String(t.video_id) === id && !t.duration) t.duration = st.duration;
+            }
+            for (const t of history) {
+              if (String(t.video_id) === id && !t.duration) t.duration = st.duration;
+            }
+          }
+        }
         updateQueueProgress();
         updatePrepProgress();
         scheduleBpmPrefetch();
