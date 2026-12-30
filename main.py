@@ -455,7 +455,7 @@ def base_yt_opts():
         "http_headers": {"User-Agent": UA},
         "extractor_args": {
             "youtube": {
-                "player_client": ["ios", "visionos", "tv_simply", "android_vr"],
+                "player_client": ["ios", "android_vr", "tv_simply", "web_safari", "mweb"],
             }
         },
     }
@@ -511,6 +511,14 @@ def diag_network():
         except Exception as e:
             res["tcp"][host] = {"ok": False, "error": str(e), "ms": int((time.time() - t0) * 1000)}
     return res
+
+
+def tag_tracks(tracks, source, note=""):
+    for t in tracks:
+        t["source"] = source
+        if note:
+            t["source_note"] = note
+    return tracks
 
 
 def search_tracks_rutube(query, limit=8):
@@ -658,6 +666,56 @@ def search_tracks_invidious(query, limit=8):
         ex.shutdown(wait=False, cancel_futures=True)
 
 
+def debug_search_all(query, limit=5):
+    detect_local_proxy()
+    tests = [
+        ("YouTube", search_tracks_youtube),
+        ("SoundCloud", search_tracks_soundcloud),
+        ("Invidious", search_tracks_invidious),
+        ("Rutube", search_tracks_rutube),
+    ]
+    out = {"query": query, "proxy": PROXY_URL, "sources": {}}
+    ex = ThreadPoolExecutor(max_workers=4)
+    futs = {}
+    t0_all = time.time()
+    for name, fn in tests:
+        t0 = time.time()
+        futs[ex.submit(fn, query, limit)] = (name, t0)
+
+    deadline = time.time() + 14.0
+    try:
+        while futs and time.time() < deadline:
+            done, _ = wait(list(futs.keys()), timeout=max(0.1, deadline - time.time()), return_when=FIRST_COMPLETED)
+            for fut in done:
+                name, t0 = futs.pop(fut)
+                ms = int((time.time() - t0) * 1000)
+                try:
+                    res = fut.result()
+                    out["sources"][name] = {
+                        "ok": True,
+                        "count": len(res),
+                        "ms": ms,
+                        "sample": res[:2],
+                    }
+                except Exception as e:
+                    out["sources"][name] = {
+                        "ok": False,
+                        "error": str(e)[:300],
+                        "ms": ms,
+                    }
+        for fut, (name, t0) in list(futs.items()):
+            fut.cancel()
+            out["sources"][name] = {
+                "ok": False,
+                "error": "timeout",
+                "ms": int((time.time() - t0) * 1000),
+            }
+    finally:
+        ex.shutdown(wait=False, cancel_futures=True)
+    out["total_ms"] = int((time.time() - t0_all) * 1000)
+    return out
+
+
 def search_tracks(query, limit=8):
     limit = max(1, min(20, int(limit)))
     detect_local_proxy()
@@ -672,7 +730,11 @@ def search_tracks(query, limit=8):
         uploader = info.get("uploader") or info.get("channel")
         if uploader and uploader not in title:
             title = f"{uploader} — {title}"
-        return [{"video_id": vid, "title": title, "duration": info.get("duration")}]
+        return tag_tracks([{
+            "video_id": vid,
+            "title": title,
+            "duration": info.get("duration"),
+        }], "YouTube")
 
     preferred = [
         ("YouTube", search_tracks_youtube),
@@ -683,7 +745,7 @@ def search_tracks(query, limit=8):
     ex = ThreadPoolExecutor(max_workers=4)
     pref_futs = {ex.submit(fn, query, limit): name for name, fn in preferred}
     rt_fut = ex.submit(search_tracks_rutube, query, limit)
-    deadline_pref = time.time() + 6.5
+    deadline_pref = time.time() + 14.0
     try:
         while pref_futs and time.time() < deadline_pref:
             done, _ = wait(list(pref_futs.keys()), timeout=max(0.1, deadline_pref - time.time()), return_when=FIRST_COMPLETED)
@@ -693,7 +755,7 @@ def search_tracks(query, limit=8):
                     res = fut.result()
                     if res:
                         ex.shutdown(wait=False, cancel_futures=True)
-                        return res
+                        return tag_tracks(res, name)
                     errors.append(f"{name}: пусто")
                 except Exception as e:
                     errors.append(f"{name}: {str(e)[:120]}")
@@ -706,7 +768,8 @@ def search_tracks(query, limit=8):
                 rt_res = rt_fut.result()
                 if rt_res:
                     ex.shutdown(wait=False, cancel_futures=True)
-                    return rt_res
+                    note = "; ".join(errors)[:240]
+                    return tag_tracks(rt_res, "Rutube", note)
             except Exception as e:
                 errors.append(f"Rutube: {str(e)[:120]}")
 
@@ -1173,6 +1236,20 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/diag":
             self.send_json(200, diag_network())
             return
+        if path == "/debug_search":
+            qs = urllib.parse.parse_qs(parsed.query)
+            q = (qs.get("q") or [""])[0].strip()
+            limit = int((qs.get("limit") or ["5"])[0])
+            if not q:
+                self.send_json(400, {"error": "missing q"})
+                return
+            try:
+                res = debug_search_all(q, limit)
+                self.send_json(200, res)
+            except Exception as e:
+                traceback.print_exc()
+                self.send_json(500, {"error": str(e)})
+            return
         if path == "/icon.svg":
             svg = (
                 '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">'
@@ -1319,7 +1396,7 @@ class Handler(BaseHTTPRequestHandler):
                 limit = int(payload.get("limit", 8))
                 print(f"[SEARCH] query={query!r}", flush=True)
                 tracks = search_tracks(query, limit)
-                print(f"[SEARCH] найдено: {len(tracks)}", flush=True)
+                print(f"[SEARCH] найдено: {len(tracks)} (source={tracks[0].get('source') if tracks else '?'})", flush=True)
                 self.send_json(200, tracks)
             except Exception as e:
                 traceback.print_exc()
