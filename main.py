@@ -1096,9 +1096,9 @@ def _innertube_player_raw(video_id, client_name="WEB", client_version="2.2024010
 
 def resolve_media_info_innertube(video_id, exclude_urls=None):
     clients = [
+        ("WEB", "2.20240101.00.00", 0, UA),
         ("ANDROID", "19.09.37", 30, "com.google.android.youtube/19.09.37 (Linux; U; Android 11) (gzip)"),
         ("IOS", "19.09.3", 0, "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"),
-        ("WEB", "2.20240101.00.00", 0, UA),
     ]
     for client_name, client_version, sdk_ver, client_ua in clients:
         try:
