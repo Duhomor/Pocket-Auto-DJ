@@ -1060,22 +1060,23 @@ def search_tracks(query, limit=8):
     raise RuntimeError("; ".join(errors) if errors else "Поиск не удался")
 
 
-def _innertube_player_raw(video_id, client_name="ANDROID", client_version="19.09.37", android_sdk_version=30):
+def _innertube_player_raw(video_id, client_name="WEB", client_version="2.20240101.00.00", android_sdk_version=30):
     body = {
         "context": {
             "client": {
                 "clientName": client_name,
                 "clientVersion": client_version,
-                "androidSdkVersion": android_sdk_version,
                 "hl": "ru",
                 "gl": "RU",
             }
         },
         "videoId": str(video_id),
     }
+    if client_name == "ANDROID":
+        body["context"]["client"]["androidSdkVersion"] = android_sdk_version
     data = json.dumps(body).encode("utf-8")
     url = f"https://www.youtube.com/youtubei/v1/player?key={INNERTUBE_KEY}&prettyPrint=false"
-    ua_val = "com.google.android.youtube/19.09.37 (Linux; U; Android 11) (gzip)" if client_name == "ANDROID" else f"Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
+    ua_val = UA if client_name == "WEB" else ("com.google.android.youtube/19.09.37 (Linux; U; Android 11) (gzip)" if client_name == "ANDROID" else "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1")
     req = urllib.request.Request(
         url,
         data=data,
@@ -1095,6 +1096,7 @@ def _innertube_player_raw(video_id, client_name="ANDROID", client_version="19.09
 
 def resolve_media_info_innertube(video_id, exclude_urls=None):
     clients = [
+        ("WEB", "2.20240101.00.00", 0, UA),
         ("ANDROID", "19.09.37", 30, "com.google.android.youtube/19.09.37 (Linux; U; Android 11) (gzip)"),
         ("IOS", "19.09.3", 0, "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"),
     ]
