@@ -922,7 +922,7 @@
         text = 'в очереди на загрузку';
       } else if (st.status === 'error') {
         pct = 100;
-        text = 'ошибка загрузки';
+        text = st.message ? `ошибка: ${st.message}` : 'ошибка загрузки';
       } else {
         pct = 0;
         text = '—';

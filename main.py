@@ -661,7 +661,6 @@ def get_sc_client_id():
             with urlopen_req(req, timeout=8) as resp:
                 html = resp.read().decode("utf-8", errors="ignore")
             
-            # Сначала ищем в JS-бандлах, так как это надежнее
             js_urls = re.findall(r'src="(https://[a-z0-9-]+\.sndcdn\.com/assets/[^"]+\.js)"', html)
             if js_urls:
                 for js_url in reversed(js_urls[-5:]):
@@ -676,7 +675,6 @@ def get_sc_client_id():
                     except Exception:
                         continue
 
-            # Запасной вариант - поиск в самом HTML
             m = re.search(r'client_id\s*[:=]\s*"([a-zA-Z0-9]{20,})"', html)
             if not m:
                 m = re.search(r'client_id=([a-zA-Z0-9]{20,})', html)
@@ -729,46 +727,7 @@ def search_tracks_soundcloud_direct(query, limit=8):
 
 
 def search_tracks_soundcloud(query, limit=8):
-    errors = []
-    try:
-        return search_tracks_soundcloud_direct(query, limit)
-    except Exception as e:
-        errors.append("direct: " + str(e)[:160])
-
-    try:
-        opts_sc = base_yt_opts()
-        opts_sc.update({
-            "extract_flat": True,
-            "skip_download": True,
-            "playlistend": limit,
-        })
-        with yt_dlp.YoutubeDL(opts_sc) as ydl:
-            info_sc = ydl.extract_info(f"scsearch{limit}:{query}", download=False)
-        out_sc = []
-        for e in (info_sc.get("entries") or []):
-            if not e:
-                continue
-            url = e.get("url") or e.get("webpage_url")
-            if not url:
-                continue
-            title = (e.get("title") or "Unknown").strip()
-            uploader = e.get("uploader") or e.get("channel")
-            if uploader and uploader not in title:
-                title = f"{uploader} — {title}"
-            out_sc.append({
-                "video_id": encode_sc_id(url),
-                "title": title,
-                "duration": e.get("duration"),
-            })
-            if len(out_sc) >= limit:
-                break
-        if out_sc:
-            return out_sc
-        errors.append("yt-dlp: пустой результат")
-    except Exception as e:
-        errors.append("yt-dlp: " + str(e)[:160])
-
-    raise RuntimeError("; ".join(errors) if errors else "Поиск SoundCloud не удался")
+    return search_tracks_soundcloud_direct(query, limit)
 
 
 def search_tracks_rutube(query, limit=8):
@@ -1101,10 +1060,101 @@ def search_tracks(query, limit=8):
     raise RuntimeError("; ".join(errors) if errors else "Поиск не удался")
 
 
+def _innertube_player_raw(video_id, client_name="ANDROID", client_version="19.09.37", android_sdk_version=30):
+    body = {
+        "context": {
+            "client": {
+                "clientName": client_name,
+                "clientVersion": client_version,
+                "androidSdkVersion": android_sdk_version,
+                "hl": "ru",
+                "gl": "RU",
+            }
+        },
+        "videoId": str(video_id),
+    }
+    data = json.dumps(body).encode("utf-8")
+    url = f"https://www.youtube.com/youtubei/v1/player?key={INNERTUBE_KEY}&prettyPrint=false"
+    ua_val = "com.google.android.youtube/19.09.37 (Linux; U; Android 11) (gzip)" if client_name == "ANDROID" else f"Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
+    req = urllib.request.Request(
+        url,
+        data=data,
+        method="POST",
+        headers={
+            "User-Agent": ua_val,
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "Origin": "https://www.youtube.com",
+            "Referer": "https://www.youtube.com/",
+        },
+    )
+    with urlopen_req(req, timeout=8) as resp:
+        raw = resp.read().decode("utf-8", errors="ignore")
+    return json.loads(raw)
+
+
+def resolve_media_info_innertube(video_id, exclude_urls=None):
+    clients = [
+        ("ANDROID", "19.09.37", 30, "com.google.android.youtube/19.09.37 (Linux; U; Android 11) (gzip)"),
+        ("IOS", "19.09.3", 0, "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"),
+    ]
+    for client_name, client_version, sdk_ver, client_ua in clients:
+        try:
+            obj = _innertube_player_raw(video_id, client_name, client_version, sdk_ver)
+            streaming_data = obj.get("streamingData") or {}
+            adaptive_formats = streaming_data.get("adaptiveFormats") or streaming_data.get("formats") or []
+            candidates = []
+            for f in adaptive_formats:
+                url = f.get("url")
+                if not url or url in (exclude_urls or []):
+                    continue
+                mime = (f.get("mimeType") or "").lower()
+                if "audio/" not in mime:
+                    continue
+                ext = "m4a" if "mp4" in mime else ("webm" if "webm" in mime else "m4a")
+                candidates.append({
+                    "url": url,
+                    "protocol": "https",
+                    "acodec": "aac" if "mp4" in mime else "opus",
+                    "vcodec": "none",
+                    "ext": ext,
+                    "height": 9999,
+                    "filesize": int(f.get("contentLength") or f.get("bitrate") or 0),
+                    "tbr": int(f.get("bitrate") or 0),
+                    "is_audio_only": True,
+                    "http_headers": {"User-Agent": client_ua},
+                })
+            if candidates:
+                def sort_key(c):
+                    ext_rank = 0 if c["ext"] in ("m4a", "mp3") else (1 if "mp4" in c["ext"] else 2)
+                    fs = c["filesize"] if c["filesize"] else 10 ** 12
+                    return (ext_rank, fs, c["tbr"])
+                candidates.sort(key=sort_key)
+                chosen = candidates[0]
+                microformat = obj.get("microformat") or {}
+                player_microformat = microformat.get("playerMicroformatRenderer") or {}
+                dur_text = player_microformat.get("lengthSeconds")
+                duration = int(dur_text) if dur_text else 0
+                chosen["duration"] = duration
+                return chosen
+        except Exception as e:
+            pass
+    return None
+
+
 def resolve_media_info(video_id, exclude_urls=None):
     detect_local_proxy()
     vid = str(video_id)
     sc_url = decode_sc_id(vid)
+    if not sc_url and not is_rt_id(vid):
+        # 1. Сначала пробуем Innertube player API без yt-dlp
+        try:
+            res = resolve_media_info_innertube(vid, exclude_urls)
+            if res:
+                return res
+        except Exception:
+            pass
+
     if sc_url:
         target_url = sc_url
     elif is_rt_id(vid):
@@ -1615,20 +1665,21 @@ class Handler(BaseHTTPRequestHandler):
                 fp, _ = find_cached(vid)
                 job = JOBS.get(vid)
                 dur = job.duration if job else 0
+                st = get_progress(vid)
                 if fp:
                     touch_file(fp)
-                    st = get_progress(vid)
                     if not st or st.get("status") != "downloading":
                         set_progress(vid, "done", 100, duration=dur or None)
-                        out[vid] = {"status": "done", "percent": 100, "duration": dur}
-                    else:
-                        out[vid] = {"status": st.get("status"), "percent": st.get("percent", 0), "duration": dur or st.get("duration", 0)}
+                        st = get_progress(vid)
+                if st:
+                    out[vid] = {
+                        "status": st.get("status", "idle"),
+                        "percent": st.get("percent", 0),
+                        "message": st.get("message", ""),
+                        "duration": dur or st.get("duration", 0),
+                    }
                 else:
-                    st = get_progress(vid)
-                    if st:
-                        out[vid] = {"status": st.get("status"), "percent": st.get("percent", 0), "duration": dur or st.get("duration", 0)}
-                    else:
-                        out[vid] = {"status": "idle", "percent": 0, "duration": 0}
+                    out[vid] = {"status": "idle", "percent": 0, "message": "", "duration": 0}
             self.send_json(200, out)
             return
         m_cache = re.match(r"^/cache-audio/([A-Za-z0-9_-]+)", path)
