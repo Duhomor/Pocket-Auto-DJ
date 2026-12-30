@@ -87,6 +87,10 @@ PROXY_PORTS = [
     12333, 12334,
 ]
 
+SC_CLIENT_ID = None
+SC_CLIENT_LOCK = threading.Lock()
+INNERTUBE_KEY = "AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8"
+
 
 class MediaJob:
     def __init__(self, video_id):
@@ -473,52 +477,277 @@ def extract_youtube_id(text):
     return None
 
 
-def diag_network():
-    detect_local_proxy()
-    res = {
-        "proxy_url": PROXY_URL,
-        "socks_port": PROXY_SOCKS,
-        "http_proxy_port": PROXY_HTTP_LOCAL,
-        "ip": None,
-        "ip_error": None,
-        "https_youtube": None,
-        "tcp": {},
+def _parse_duration_text(s):
+    if not s:
+        return None
+    s = str(s).strip()
+    parts = s.split(":")
+    try:
+        nums = [int(p) for p in parts]
+    except ValueError:
+        return None
+    if len(nums) == 2:
+        return nums[0] * 60 + nums[1]
+    if len(nums) == 3:
+        return nums[0] * 3600 + nums[1] * 60 + nums[2]
+    return None
+
+
+def _innertube_search_raw(query, limit=8, client_name="WEB", client_version="2.20240101.00.00"):
+    body = {
+        "context": {
+            "client": {
+                "clientName": client_name,
+                "clientVersion": client_version,
+                "hl": "ru",
+                "gl": "RU",
+            }
+        },
+        "query": query,
     }
-    try:
-        req = urllib.request.Request("https://api.ipify.org?format=json", headers={"User-Agent": UA})
-        with urlopen_req(req, timeout=5) as resp:
-            data = json.loads(resp.read().decode("utf-8", errors="ignore"))
-            res["ip"] = data.get("ip")
-    except Exception as e:
-        res["ip_error"] = str(e)
+    data = json.dumps(body).encode("utf-8")
+    url = f"https://www.youtube.com/youtubei/v1/search?key={INNERTUBE_KEY}&prettyPrint=false"
+    req = urllib.request.Request(
+        url,
+        data=data,
+        method="POST",
+        headers={
+            "User-Agent": UA,
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "Origin": "https://www.youtube.com",
+            "Referer": "https://www.youtube.com/",
+        },
+    )
+    with urlopen_req(req, timeout=8) as resp:
+        raw = resp.read().decode("utf-8", errors="ignore")
+    obj = json.loads(raw)
 
-    try:
-        req = urllib.request.Request("https://www.youtube.com/robots.txt", headers={"User-Agent": UA})
-        with urlopen_req(req, timeout=8) as resp:
-            res["https_youtube"] = {"ok": True, "status": resp.status}
-    except Exception as e:
-        res["https_youtube"] = {"ok": False, "error": str(e)[:160]}
+    found = []
 
-    for host, port in [
-        ("www.youtube.com", 443),
-        ("api-v2.soundcloud.com", 443),
-        ("rutube.ru", 443),
-    ]:
-        t0 = time.time()
+    def walk(x):
+        if isinstance(x, dict):
+            vr = x.get("videoRenderer")
+            if isinstance(vr, dict):
+                found.append(vr)
+            for v in x.values():
+                walk(v)
+        elif isinstance(x, list):
+            for v in x:
+                walk(v)
+
+    walk(obj)
+
+    out = []
+    seen = set()
+    for vr in found:
+        vid = vr.get("videoId")
+        if not vid or vid in seen:
+            continue
+        seen.add(vid)
+
+        title = ""
+        t = vr.get("title") or {}
+        if isinstance(t, dict):
+            runs = t.get("runs")
+            if isinstance(runs, list) and runs:
+                title = runs[0].get("text") or ""
+            else:
+                title = t.get("simpleText") or ""
+        if not title:
+            title = "Unknown"
+
+        owner = ""
+        for k in ("ownerText", "longBylineText"):
+            o = vr.get(k) or {}
+            if isinstance(o, dict):
+                runs = o.get("runs")
+                if isinstance(runs, list) and runs:
+                    owner = runs[0].get("text") or ""
+                    if owner:
+                        break
+        if owner and owner not in title:
+            title = f"{owner} — {title}"
+
+        dur = None
+        lt = vr.get("lengthText") or {}
+        if isinstance(lt, dict):
+            s = lt.get("simpleText")
+            if s:
+                dur = _parse_duration_text(s)
+
+        out.append({
+            "video_id": str(vid),
+            "title": title.strip(),
+            "duration": dur,
+        })
+        if len(out) >= limit:
+            break
+    return out
+
+
+def search_tracks_youtube_innertube(query, limit=8):
+    errors = []
+    clients = [
+        ("WEB", "2.20240101.00.00"),
+        ("MWEB", "2.20240101.00.00"),
+        ("ANDROID", "19.09.37"),
+    ]
+    for client_name, client_version in clients:
         try:
-            with socket.create_connection((host, port), timeout=4):
-                res["tcp"][host] = {"ok": True, "ms": int((time.time() - t0) * 1000)}
+            res = _innertube_search_raw(query, limit, client_name, client_version)
+            if res:
+                return res
+            errors.append(f"{client_name}: пусто")
         except Exception as e:
-            res["tcp"][host] = {"ok": False, "error": str(e), "ms": int((time.time() - t0) * 1000)}
-    return res
+            errors.append(f"{client_name}: {str(e)[:120]}")
+    raise RuntimeError("; ".join(errors) if errors else "Innertube: пустой результат")
 
 
-def tag_tracks(tracks, source, note=""):
-    for t in tracks:
-        t["source"] = source
-        if note:
-            t["source_note"] = note
-    return tracks
+def search_tracks_youtube(query, limit=8):
+    errors = []
+    try:
+        res = search_tracks_youtube_innertube(query, limit)
+        if res:
+            return res
+    except Exception as e:
+        errors.append("innertube: " + str(e)[:160])
+
+    try:
+        opts = base_yt_opts()
+        opts.pop("extractor_args", None)
+        opts.update({
+            "extract_flat": True,
+            "skip_download": True,
+            "playlistend": limit,
+            "ignore_no_formats_error": True,
+        })
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(f"ytsearch{limit}:{query}", download=False)
+        out = []
+        for e in (info.get("entries") or []):
+            if not e or not e.get("id"):
+                continue
+            title = (e.get("title") or "Unknown").strip()
+            uploader = e.get("uploader") or e.get("channel")
+            if uploader and uploader not in title:
+                title = f"{uploader} — {title}"
+            out.append({
+                "video_id": str(e["id"]),
+                "title": title,
+                "duration": e.get("duration"),
+            })
+            if len(out) >= limit:
+                break
+        if out:
+            return out
+        errors.append("yt-dlp: пустой результат")
+    except Exception as e:
+        errors.append("yt-dlp: " + str(e)[:160])
+
+    raise RuntimeError("; ".join(errors) if errors else "Поиск YouTube не удался")
+
+
+def get_sc_client_id():
+    global SC_CLIENT_ID
+    with SC_CLIENT_LOCK:
+        if SC_CLIENT_ID:
+            return SC_CLIENT_ID
+        req = urllib.request.Request(
+            "https://soundcloud.com/",
+            headers={"User-Agent": UA, "Accept": "text/html"},
+        )
+        with urlopen_req(req, timeout=8) as resp:
+            html = resp.read().decode("utf-8", errors="ignore")
+        m = re.search(r'client_id\s*[:=]\s*"([a-zA-Z0-9]{20,})"', html)
+        if not m:
+            m = re.search(r'client_id=([a-zA-Z0-9]{20,})', html)
+        if not m:
+            raise RuntimeError("SoundCloud client_id не найден")
+        SC_CLIENT_ID = m.group(1)
+        return SC_CLIENT_ID
+
+
+def search_tracks_soundcloud_direct(query, limit=8):
+    cid = get_sc_client_id()
+    qs = urllib.parse.urlencode({
+        "q": query,
+        "client_id": cid,
+        "limit": limit,
+        "offset": 0,
+        "linked_partitioning": 1,
+    })
+    url = "https://api-v2.soundcloud.com/search/tracks?" + qs
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": UA, "Accept": "application/json"},
+    )
+    with urlopen_req(req, timeout=8) as resp:
+        data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+    out = []
+    for item in (data.get("collection") or []):
+        permalink = item.get("permalink_url")
+        if not permalink:
+            continue
+        title = (item.get("title") or "Unknown").strip()
+        user = (item.get("user") or {}).get("username")
+        if user and user not in title:
+            title = f"{user} — {title}"
+        dur_ms = item.get("duration")
+        dur = (dur_ms / 1000.0) if isinstance(dur_ms, (int, float)) and dur_ms > 0 else None
+        out.append({
+            "video_id": encode_sc_id(permalink),
+            "title": title,
+            "duration": dur,
+        })
+        if len(out) >= limit:
+            break
+    if not out:
+        raise RuntimeError("пустой результат")
+    return out
+
+
+def search_tracks_soundcloud(query, limit=8):
+    errors = []
+    try:
+        return search_tracks_soundcloud_direct(query, limit)
+    except Exception as e:
+        errors.append("direct: " + str(e)[:160])
+
+    try:
+        opts_sc = base_yt_opts()
+        opts_sc.update({
+            "extract_flat": True,
+            "skip_download": True,
+            "playlistend": limit,
+        })
+        with yt_dlp.YoutubeDL(opts_sc) as ydl:
+            info_sc = ydl.extract_info(f"scsearch{limit}:{query}", download=False)
+        out_sc = []
+        for e in (info_sc.get("entries") or []):
+            if not e:
+                continue
+            url = e.get("url") or e.get("webpage_url")
+            if not url:
+                continue
+            title = (e.get("title") or "Unknown").strip()
+            uploader = e.get("uploader") or e.get("channel")
+            if uploader and uploader not in title:
+                title = f"{uploader} — {title}"
+            out_sc.append({
+                "video_id": encode_sc_id(url),
+                "title": title,
+                "duration": e.get("duration"),
+            })
+            if len(out_sc) >= limit:
+                break
+        if out_sc:
+            return out_sc
+        errors.append("yt-dlp: пустой результат")
+    except Exception as e:
+        errors.append("yt-dlp: " + str(e)[:160])
+
+    raise RuntimeError("; ".join(errors) if errors else "Поиск SoundCloud не удался")
 
 
 def search_tracks_rutube(query, limit=8):
@@ -546,68 +775,6 @@ def search_tracks_rutube(query, limit=8):
         if len(out) >= limit:
             break
     return out
-
-
-def search_tracks_youtube(query, limit=8):
-    opts = base_yt_opts()
-    opts.update({
-        "extract_flat": True,
-        "skip_download": True,
-        "playlistend": limit,
-        "ignore_no_formats_error": True,
-    })
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(f"ytsearch{limit}:{query}", download=False)
-    out = []
-    for e in (info.get("entries") or []):
-        if not e or not e.get("id"):
-            continue
-        title = (e.get("title") or "Unknown").strip()
-        uploader = e.get("uploader") or e.get("channel")
-        if uploader and uploader not in title:
-            title = f"{uploader} — {title}"
-        out.append({
-            "video_id": str(e["id"]),
-            "title": title,
-            "duration": e.get("duration"),
-        })
-        if len(out) >= limit:
-            break
-    if not out:
-        raise RuntimeError("пустой результат")
-    return out
-
-
-def search_tracks_soundcloud(query, limit=8):
-    opts_sc = base_yt_opts()
-    opts_sc.update({
-        "extract_flat": True,
-        "skip_download": True,
-        "playlistend": limit,
-    })
-    with yt_dlp.YoutubeDL(opts_sc) as ydl:
-        info_sc = ydl.extract_info(f"scsearch{limit}:{query}", download=False)
-    out_sc = []
-    for e in (info_sc.get("entries") or []):
-        if not e:
-            continue
-        url = e.get("url") or e.get("webpage_url")
-        if not url:
-            continue
-        title = (e.get("title") or "Unknown").strip()
-        uploader = e.get("uploader") or e.get("channel")
-        if uploader and uploader not in title:
-            title = f"{uploader} — {title}"
-        out_sc.append({
-            "video_id": encode_sc_id(url),
-            "title": title,
-            "duration": e.get("duration"),
-        })
-        if len(out_sc) >= limit:
-            break
-    if not out_sc:
-        raise RuntimeError("пустой результат")
-    return out_sc
 
 
 def search_tracks_invidious(query, limit=8):
@@ -666,6 +833,124 @@ def search_tracks_invidious(query, limit=8):
         ex.shutdown(wait=False, cancel_futures=True)
 
 
+def diag_network():
+    detect_local_proxy()
+    res = {
+        "proxy_url": PROXY_URL,
+        "socks_port": PROXY_SOCKS,
+        "http_proxy_port": PROXY_HTTP_LOCAL,
+        "ip": None,
+        "ip_error": None,
+        "https_youtube": None,
+        "tcp": {},
+    }
+    try:
+        from yt_dlp.version import __version__ as _ytv
+        res["yt_dlp_version"] = _ytv
+    except Exception as e:
+        res["yt_dlp_version"] = f"err: {e}"
+
+    try:
+        req = urllib.request.Request("https://api.ipify.org?format=json", headers={"User-Agent": UA})
+        with urlopen_req(req, timeout=5) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+            res["ip"] = data.get("ip")
+    except Exception as e:
+        res["ip_error"] = str(e)
+
+    try:
+        req = urllib.request.Request("https://www.youtube.com/robots.txt", headers={"User-Agent": UA})
+        with urlopen_req(req, timeout=8) as resp:
+            res["https_youtube"] = {"ok": True, "status": resp.status}
+    except Exception as e:
+        res["https_youtube"] = {"ok": False, "error": str(e)[:160]}
+
+    for host, port in [
+        ("www.youtube.com", 443),
+        ("api-v2.soundcloud.com", 443),
+        ("rutube.ru", 443),
+    ]:
+        t0 = time.time()
+        try:
+            with socket.create_connection((host, port), timeout=4):
+                res["tcp"][host] = {"ok": True, "ms": int((time.time() - t0) * 1000)}
+        except Exception as e:
+            res["tcp"][host] = {"ok": False, "error": str(e), "ms": int((time.time() - t0) * 1000)}
+
+    def _test_innertube():
+        t0 = time.time()
+        try:
+            r = search_tracks_youtube_innertube("test", 1)
+            return {"ok": True, "count": len(r), "ms": int((time.time() - t0) * 1000)}
+        except Exception as e:
+            return {"ok": False, "error": str(e)[:300], "ms": int((time.time() - t0) * 1000)}
+
+    def _test_ytdlp_search():
+        t0 = time.time()
+        try:
+            opts = base_yt_opts()
+            opts.pop("extractor_args", None)
+            opts.update({
+                "extract_flat": True,
+                "skip_download": True,
+                "playlistend": 1,
+                "ignore_no_formats_error": True,
+            })
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info("ytsearch1:test", download=False)
+            entries = info.get("entries") or []
+            return {
+                "ok": bool(entries),
+                "count": len(entries),
+                "ms": int((time.time() - t0) * 1000),
+                "error": None if entries else "пустой результат",
+            }
+        except Exception as e:
+            return {"ok": False, "error": str(e)[:300], "ms": int((time.time() - t0) * 1000)}
+
+    def _test_sc_direct():
+        t0 = time.time()
+        try:
+            r = search_tracks_soundcloud_direct("test", 1)
+            return {"ok": True, "count": len(r), "ms": int((time.time() - t0) * 1000)}
+        except Exception as e:
+            return {"ok": False, "error": str(e)[:300], "ms": int((time.time() - t0) * 1000)}
+
+    def _test_https(url):
+        t0 = time.time()
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": UA})
+            with urlopen_req(req, timeout=8) as resp:
+                return {"ok": True, "status": resp.status, "ms": int((time.time() - t0) * 1000)}
+        except Exception as e:
+            return {"ok": False, "error": str(e)[:300], "ms": int((time.time() - t0) * 1000)}
+
+    tests = {
+        "innertube_search": _test_innertube,
+        "ytdlp_search": _test_ytdlp_search,
+        "soundcloud_direct": _test_sc_direct,
+        "https_soundcloud": lambda: _test_https("https://soundcloud.com/"),
+    }
+    ex = ThreadPoolExecutor(max_workers=4)
+    futs = {ex.submit(fn): name for name, fn in tests.items()}
+    deadline = time.time() + 12.0
+    try:
+        while futs and time.time() < deadline:
+            done, _ = wait(list(futs.keys()), timeout=max(0.1, deadline - time.time()), return_when=FIRST_COMPLETED)
+            for fut in done:
+                name = futs.pop(fut)
+                try:
+                    res[name] = fut.result()
+                except Exception as e:
+                    res[name] = {"ok": False, "error": str(e)[:300]}
+        for fut, name in list(futs.items()):
+            fut.cancel()
+            res[name] = {"ok": False, "error": "timeout"}
+    finally:
+        ex.shutdown(wait=False, cancel_futures=True)
+    return res
+
+
 def debug_search_all(query, limit=5):
     detect_local_proxy()
     tests = [
@@ -675,6 +960,11 @@ def debug_search_all(query, limit=5):
         ("Rutube", search_tracks_rutube),
     ]
     out = {"query": query, "proxy": PROXY_URL, "sources": {}}
+    try:
+        from yt_dlp.version import __version__ as _ytv
+        out["yt_dlp_version"] = _ytv
+    except Exception:
+        pass
     ex = ThreadPoolExecutor(max_workers=4)
     futs = {}
     t0_all = time.time()
@@ -714,6 +1004,14 @@ def debug_search_all(query, limit=5):
         ex.shutdown(wait=False, cancel_futures=True)
     out["total_ms"] = int((time.time() - t0_all) * 1000)
     return out
+
+
+def tag_tracks(tracks, source, note=""):
+    for t in tracks:
+        t["source"] = source
+        if note:
+            t["source_note"] = note
+    return tracks
 
 
 def search_tracks(query, limit=8):
