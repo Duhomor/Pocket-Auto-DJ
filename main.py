@@ -459,7 +459,7 @@ def base_yt_opts():
         "http_headers": {"User-Agent": UA},
         "extractor_args": {
             "youtube": {
-                "player_client": ["ios", "android_vr", "tv_simply", "web_safari", "mweb"],
+                "player_client": ["android", "web", "tv"],
             }
         },
     }
@@ -653,19 +653,40 @@ def get_sc_client_id():
     with SC_CLIENT_LOCK:
         if SC_CLIENT_ID:
             return SC_CLIENT_ID
-        req = urllib.request.Request(
-            "https://soundcloud.com/",
-            headers={"User-Agent": UA, "Accept": "text/html"},
-        )
-        with urlopen_req(req, timeout=8) as resp:
-            html = resp.read().decode("utf-8", errors="ignore")
-        m = re.search(r'client_id\s*[:=]\s*"([a-zA-Z0-9]{20,})"', html)
-        if not m:
-            m = re.search(r'client_id=([a-zA-Z0-9]{20,})', html)
-        if not m:
-            raise RuntimeError("SoundCloud client_id не найден")
-        SC_CLIENT_ID = m.group(1)
-        return SC_CLIENT_ID
+        try:
+            req = urllib.request.Request(
+                "https://soundcloud.com/",
+                headers={"User-Agent": UA, "Accept": "text/html"},
+            )
+            with urlopen_req(req, timeout=8) as resp:
+                html = resp.read().decode("utf-8", errors="ignore")
+            
+            # Сначала ищем в JS-бандлах, так как это надежнее
+            js_urls = re.findall(r'src="(https://[a-z0-9-]+\.sndcdn\.com/assets/[^"]+\.js)"', html)
+            if js_urls:
+                for js_url in reversed(js_urls[-5:]):
+                    try:
+                        with urlopen_req(js_url, timeout=5) as resp_js:
+                            js_content = resp_js.read().decode("utf-8", errors="ignore")
+                        m = re.search(r'client_id\s*:\s*"([a-zA-Z0-9]{32})"', js_content)
+                        if m:
+                            SC_CLIENT_ID = m.group(1)
+                            print(f"[SC] Found client_id in JS: {SC_CLIENT_ID}", flush=True)
+                            return SC_CLIENT_ID
+                    except Exception:
+                        continue
+
+            # Запасной вариант - поиск в самом HTML
+            m = re.search(r'client_id\s*[:=]\s*"([a-zA-Z0-9]{20,})"', html)
+            if not m:
+                m = re.search(r'client_id=([a-zA-Z0-9]{20,})', html)
+            if m:
+                SC_CLIENT_ID = m.group(1)
+                return SC_CLIENT_ID
+        except Exception as e:
+            print(f"[SC] Error finding client_id: {e}", flush=True)
+
+        raise RuntimeError("SoundCloud client_id не найден")
 
 
 def search_tracks_soundcloud_direct(query, limit=8):
@@ -1080,7 +1101,7 @@ def search_tracks(query, limit=8):
     raise RuntimeError("; ".join(errors) if errors else "Поиск не удался")
 
 
-def resolve_media_info(video_id):
+def resolve_media_info(video_id, exclude_urls=None):
     detect_local_proxy()
     vid = str(video_id)
     sc_url = decode_sc_id(vid)
@@ -1093,8 +1114,12 @@ def resolve_media_info(video_id):
 
     opts = base_yt_opts()
     opts["skip_download"] = True
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(target_url, download=False)
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(target_url, download=False)
+    except Exception as e:
+        raise RuntimeError(f"yt-dlp: {str(e)[:200]}")
+
     if not info:
         return None
 
@@ -1102,7 +1127,7 @@ def resolve_media_info(video_id):
     candidates = []
     for f in formats:
         url = f.get("url")
-        if not url:
+        if not url or url in (exclude_urls or []):
             continue
         acodec = (f.get("acodec") or "none").lower()
         if acodec == "none":
@@ -1123,7 +1148,7 @@ def resolve_media_info(video_id):
             "http_headers": headers,
         })
 
-    if not candidates and info.get("url"):
+    if not candidates and info.get("url") and info["url"] not in (exclude_urls or []):
         acodec = (info.get("acodec") or "none").lower()
         vcodec = (info.get("vcodec") or "none").lower()
         candidates.append({
@@ -1242,13 +1267,17 @@ def run_job(job):
         except Exception as e1:
             print(f"[JOB] first try failed {video_id}: {e1}", flush=True)
             try:
-                info2 = resolve_media_info(video_id)
+                # Попробуем исключить текущий URL и получить другой (возможно комбинированный)
+                info2 = resolve_media_info(video_id, exclude_urls=[info["url"]])
                 if info2:
                     run_ffmpeg(job, info2, copy_audio=False)
                 else:
                     raise e1
             except Exception as e2:
-                raise RuntimeError(f"{e1}; retry: {e2}")
+                err_msg = str(e1)
+                if str(e2) != str(e1):
+                    err_msg += f" | Retry: {e2}"
+                raise RuntimeError(err_msg)
 
         final_path = os.path.join(CACHE_DIR, f"{video_id}.m4a")
         tmp_final = final_path + ".remux.m4a"

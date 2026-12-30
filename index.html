@@ -175,7 +175,6 @@
       <label for="bassSwapChk">
         <input id="bassSwapChk" type="checkbox" checked> Bass Swap
       </label>
-      <button id="diagBtn" class="ghost" type="button" style="padding:4px 8px;font-size:.75rem;">Диагностика</button>
     </div>
     <div id="status" class="status"></div>
   </div>
@@ -243,7 +242,6 @@
   const leadSecInput = $('leadSecInput');
   const fadeSecInput = $('fadeSecInput');
   const bassSwapChk = $('bassSwapChk');
-  const diagBtn = $('diagBtn');
   const prepRow = $('prepRow');
   const prepLabel = $('prepLabel');
   const prepFill = $('prepFill');
@@ -2355,10 +2353,6 @@
     setStatus('Диагностика завершена (см. журнал)');
   }
 
-  diagBtn.addEventListener('click', () => {
-    openLogModal();
-    runDiagnostics();
-  });
   logBtn.addEventListener('click', () => { openLogModal(); });
   closeLogBtn.addEventListener('click', () => closeLogModal());
   runDiagBtn.addEventListener('click', () => runDiagnostics());
