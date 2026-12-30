@@ -68,6 +68,7 @@
     }
     .settings-row label { display: flex; align-items: center; gap: 6px; }
     input[type="number"] { width: 64px; padding: 7px 8px; }
+    input[type="checkbox"] { accent-color: #22c55e; width: 16px; height: 16px; }
     .list {
       margin-top: 8px; display: flex; flex-direction: column; gap: 6px;
       max-height: 300px; overflow-y: auto; overflow-x: hidden; width: 100%;
@@ -143,6 +144,10 @@
       <label for="fadeSecInput">Кроссфейд, сек:
         <input id="fadeSecInput" type="number" min="2" max="20" step="1" value="6">
       </label>
+      <label for="bassSwapChk">
+        <input id="bassSwapChk" type="checkbox" checked> Bass Swap
+      </label>
+      <button id="diagBtn" class="ghost" type="button" style="padding:4px 8px;font-size:.75rem;">Диагностика</button>
     </div>
     <div id="status" class="status"></div>
   </div>
@@ -194,6 +199,8 @@
   const volumeSlider = $('volumeSlider');
   const leadSecInput = $('leadSecInput');
   const fadeSecInput = $('fadeSecInput');
+  const bassSwapChk = $('bassSwapChk');
+  const diagBtn = $('diagBtn');
   const prepRow = $('prepRow');
   const prepLabel = $('prepLabel');
   const prepFill = $('prepFill');
@@ -204,14 +211,14 @@
   const MAX_UPNEXT = 7;
   const MAX_BPM_DURATION = 900;
   const BPM_PREFETCH_COUNT = 2;
-  const MAX_RATE_SHIFT = 0.07; // ±7%
+  const MAX_RATE_SHIFT = 0.08;
 
   let masterVolume = clamp01(parseFloat(volumeSlider.value) || 1);
   let analyzeFn = null;
   let decodeCtx = null;
   const bpmCache = new Map();
   const bpmPromises = new Map();
-  const trackAnalysis = new Map(); // id -> { bpm, cueStart, beatOffset }
+  const trackAnalysis = new Map();
   const statuses = {};
 
   let currentTrack = null;
@@ -232,13 +239,16 @@
   let activeToken = null;
   let waitResumeResolver = null;
 
+  let audioCtx = null;
+  let masterGain = null;
+
   const engines = {
-    A: { audio: $('engineA'), bpm: null, bpmFailed: false, bpmLoading: false, track: null, rampTimer: null },
-    B: { audio: $('engineB'), bpm: null, bpmFailed: false, bpmLoading: false, track: null, rampTimer: null },
+    A: { audio: $('engineA'), source: null, lowShelf: null, gain: null, bpm: null, bpmFailed: false, bpmLoading: false, track: null, rampTimer: null },
+    B: { audio: $('engineB'), source: null, lowShelf: null, gain: null, bpm: null, bpmFailed: false, bpmLoading: false, track: null, rampTimer: null },
   };
 
-  engines.A.audio.volume = masterVolume;
-  engines.B.audio.volume = 0;
+  engines.A.audio.volume = 1;
+  engines.B.audio.volume = 1;
 
   function clamp01(v) {
     if (!isFinite(v)) return 0;
@@ -326,6 +336,23 @@
     }
   }
 
+  function ensureAudio() {
+    if (!audioCtx) {
+      audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+      masterGain = audioCtx.createGain();
+      masterGain.gain.value = masterVolume;
+      masterGain.connect(audioCtx.destination);
+    }
+    return audioCtx;
+  }
+
+  async function ensureResumed() {
+    const ctx = ensureAudio();
+    if (ctx.state === 'suspended') {
+      try { await ctx.resume(); } catch (_) {}
+    }
+  }
+
   function getDecodeCtx() {
     if (!decodeCtx) {
       const OfflineCtx = window.OfflineAudioContext || window.webkitOfflineAudioContext;
@@ -337,6 +364,22 @@
       }
     }
     return decodeCtx;
+  }
+
+  function setupEngine(key) {
+    const e = engines[key];
+    if (e.source) return;
+    const ctx = ensureAudio();
+    e.source = ctx.createMediaElementSource(e.audio);
+    e.lowShelf = ctx.createBiquadFilter();
+    e.lowShelf.type = 'lowshelf';
+    e.lowShelf.frequency.value = 160;
+    e.lowShelf.gain.value = 0;
+    e.gain = ctx.createGain();
+    e.gain.gain.value = 0;
+    e.source.connect(e.lowShelf);
+    e.lowShelf.connect(e.gain);
+    e.gain.connect(masterGain);
   }
 
   async function loadBeatDetector() {
@@ -366,7 +409,6 @@
     return b;
   }
 
-  // Анализ сетки битов и стартовой точки (пропуск тишины/интро)
   function analyzeBufferGeometry(audioBuffer, bpm) {
     const result = { beatOffset: 0, cueStart: 0 };
     if (!audioBuffer || !bpm || bpm < 40) return result;
@@ -375,7 +417,7 @@
     const ch0 = audioBuffer.getChannelData(0);
     const ch1 = audioBuffer.numberOfChannels > 1 ? audioBuffer.getChannelData(1) : null;
     const maxSec = Math.min(audioBuffer.duration, 120);
-    const hop = Math.max(1, Math.floor(sr * 0.01)); // 10 мс
+    const hop = Math.max(1, Math.floor(sr * 0.01));
     const n = Math.floor(maxSec * sr / hop);
     if (n < 50) return result;
 
@@ -395,7 +437,6 @@
     for (let i = 0; i < n; i++) if (env[i] > maxEnv) maxEnv = env[i];
     if (maxEnv <= 0) return result;
 
-    // Положительная производная огибающей (onset)
     const onset = new Float32Array(n);
     for (let i = 1; i < n; i++) {
       const d = env[i] - env[i - 1];
@@ -405,7 +446,6 @@
     const stepSec = hop / sr;
     const beatDur = 60 / bpm;
 
-    // Ищем фазовый оффсет бита (0..beatDur) с шагом 10 мс
     let bestOffset = 0;
     let bestScore = -1;
     const stepsPerBeat = Math.max(1, Math.round(beatDur / stepSec));
@@ -423,7 +463,6 @@
     }
     result.beatOffset = bestOffset;
 
-    // Ищем момент старта реальной музыки (пропуск долгой тишины/интро)
     const thresh = maxEnv * 0.14;
     let firstMusicIdx = 0;
     const sustain = Math.max(1, Math.round(0.25 / stepSec));
@@ -435,17 +474,110 @@
       if (ok) { firstMusicIdx = i; break; }
     }
     let cueSec = firstMusicIdx * stepSec;
-    // Привязываем cueStart к сетке битов
     if (cueSec > 0.3) {
       const beatIndex = Math.round((cueSec - bestOffset) / beatDur);
       cueSec = Math.max(0, bestOffset + beatIndex * beatDur);
     }
-    // Не пропускаем больше 25% трека
     if (audioBuffer.duration > 30 && cueSec > audioBuffer.duration * 0.25) {
       cueSec = 0;
     }
     result.cueStart = cueSec;
     return result;
+  }
+
+  async function detectKeyCamelot(audioBuffer) {
+    try {
+      const maxDur = Math.min(audioBuffer.duration, 75);
+      const sr = 11025;
+      const OfflineCtx = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+      if (!OfflineCtx || maxDur < 2) return null;
+      const length = Math.max(1, Math.ceil(maxDur * sr));
+      const offline = new OfflineCtx(1, length, sr);
+      const src = offline.createBufferSource();
+      src.buffer = audioBuffer;
+      src.connect(offline.destination);
+      src.start(0);
+      const rendered = await offline.startRendering();
+      const data = rendered.getChannelData(0);
+      const N = 4096;
+      const numFrames = Math.min(24, Math.max(4, Math.floor((data.length - N) / (N * 1.5))));
+      const chroma = new Float64Array(12);
+      const midiStart = 48; // C3
+      const noteCount = 36; // C3..B5
+      const freqs = [];
+      for (let m = 0; m < noteCount; m++) {
+        freqs.push(440 * Math.pow(2, (midiStart + m - 69) / 12));
+      }
+      const step = Math.max(N, Math.floor((data.length - N) / Math.max(1, numFrames - 1)));
+      for (let f = 0; f < numFrames; f++) {
+        const off = f * step;
+        if (off + N > data.length) break;
+        for (let m = 0; m < noteCount; m++) {
+          const freq = freqs[m];
+          if (freq > sr / 2 - 50) continue;
+          const w = 2 * Math.PI * (freq / sr);
+          const coeff = 2 * Math.cos(w);
+          let s0 = 0, s1 = 0, s2 = 0;
+          for (let i = 0; i < N; i++) {
+            s0 = data[off + i] + coeff * s1 - s2;
+            s2 = s1; s1 = s0;
+          }
+          const power = s1 * s1 + s2 * s2 - coeff * s1 * s2;
+          chroma[m % 12] += Math.max(0, power);
+        }
+      }
+      let sum = 0;
+      for (let i = 0; i < 12; i++) sum += chroma[i];
+      if (sum <= 1e-9) return null;
+      for (let i = 0; i < 12; i++) chroma[i] /= sum;
+
+      const majProf = [6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88];
+      const minProf = [6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17];
+      function corr(a, b) {
+        let meanA = 0, meanB = 0;
+        for (let i = 0; i < 12; i++) { meanA += a[i]; meanB += b[i]; }
+        meanA /= 12; meanB /= 12;
+        let num = 0, denA = 0, denB = 0;
+        for (let i = 0; i < 12; i++) {
+          const da = a[i] - meanA, db = b[i] - meanB;
+          num += da * db; denA += da * da; denB += db * db;
+        }
+        return (denA > 0 && denB > 0) ? num / Math.sqrt(denA * denB) : 0;
+      }
+      let best = { root: 0, mode: 'major', score: -2 };
+      for (let root = 0; root < 12; root++) {
+        const rot = new Float64Array(12);
+        for (let i = 0; i < 12; i++) rot[i] = chroma[(root + i) % 12];
+        const cmaj = corr(rot, majProf);
+        if (cmaj > best.score) best = { root, mode: 'major', score: cmaj };
+        const cmin = corr(rot, minProf);
+        if (cmin > best.score) best = { root, mode: 'minor', score: cmin };
+      }
+      const MAJOR_CAMELOT = [8,3,10,5,12,7,2,9,4,11,6,1];
+      const MINOR_CAMELOT = [5,12,7,2,9,4,11,6,1,8,3,10];
+      const names = ['C','C#','D','D#','E','F','F#','G','G#','A','A#','B'];
+      const keyName = `${names[best.root]}${best.mode === 'major' ? '' : 'm'}`;
+      const num = best.mode === 'major' ? MAJOR_CAMELOT[best.root] : MINOR_CAMELOT[best.root];
+      const letter = best.mode === 'major' ? 'B' : 'A';
+      return { keyName, camelot: `${num}${letter}`, root: best.root, mode: best.mode };
+    } catch (e) {
+      console.warn('key detect failed', e);
+      return null;
+    }
+  }
+
+  function camelotCompat(a, b) {
+    if (!a || !b) return null;
+    const ma = /^(\d+)([AB])$/.exec(a);
+    const mb = /^(\d+)([AB])$/.exec(b);
+    if (!ma || !mb) return null;
+    const na = parseInt(ma[1], 10), la = ma[2];
+    const nb = parseInt(mb[1], 10), lb = mb[2];
+    if (na === nb && la === lb) return { score: 100, label: 'идеально' };
+    if (la === lb && (Math.abs(na - nb) === 1 || Math.abs(na - nb) === 11)) return { score: 90, label: 'соседняя' };
+    if (na === nb && la !== lb) return { score: 85, label: 'параллельная' };
+    if (la === lb && (Math.abs(na - nb) === 2 || Math.abs(na - nb) === 10)) return { score: 70, label: 'диагональ' };
+    return { score: 30, label: 'контраст' };
   }
 
   function streamUrlFor(track) {
@@ -489,10 +621,13 @@
       bpm = normalizeBpm(bpm);
 
       const geom = analyzeBufferGeometry(audioBuffer, bpm);
+      const keyInfo = await detectKeyCamelot(audioBuffer);
       trackAnalysis.set(key, {
         bpm,
         beatOffset: geom.beatOffset,
         cueStart: geom.cueStart,
+        camelot: keyInfo ? keyInfo.camelot : null,
+        keyName: keyInfo ? keyInfo.keyName : null,
       });
 
       bpmCache.set(key, bpm);
@@ -529,8 +664,9 @@
     });
   }
 
-  function loadTrackIntoEngine(key, track, initialVolume = null) {
+  function loadTrackIntoEngine(key, track, initialGain = 0) {
     const e = engines[key];
+    setupEngine(key);
     cancelRamp(e);
     try { e.audio.pause(); } catch (_) {}
     e.audio.removeAttribute('src');
@@ -542,13 +678,19 @@
     e.audio.preservesPitch = true;
     if ('mozPreservesPitch' in e.audio) e.audio.mozPreservesPitch = true;
     if ('webkitPreservesPitch' in e.audio) e.audio.webkitPreservesPitch = true;
+    e.audio.volume = 1;
+
+    const ctx = ensureAudio();
+    const now = ctx.currentTime;
+    try {
+      e.gain.gain.cancelScheduledValues(now);
+      e.gain.gain.setValueAtTime(initialGain, now);
+      e.lowShelf.gain.cancelScheduledValues(now);
+      e.lowShelf.gain.setValueAtTime(0, now);
+    } catch (_) {}
 
     e.audio.src = streamUrlFor(track);
     e.audio.load();
-
-    e.audio.volume = clamp01(
-      initialVolume !== null ? initialVolume : (key === activeKey ? masterVolume : 0.001)
-    );
 
     const id = String(track.video_id);
     const cachedBpm = bpmCache.get(id);
@@ -631,6 +773,7 @@
     if (audio.error) throw new Error('Ошибка загрузки аудио');
     if (audio.readyState < 2) await waitCanPlay(audio, 180000, token);
     throwIfCancelled(token);
+    await ensureResumed();
     try {
       await audio.play();
     } catch (e) {
@@ -677,6 +820,8 @@
       if (!id) return;
       const st = statuses[id] || {};
       const bpm = bpmCache.get(id);
+      const info = trackAnalysis.get(id);
+      const camelot = info?.camelot;
       const statusSpan = row.querySelector('.q-status');
       const fill = row.querySelector('.mini-fill');
 
@@ -685,10 +830,10 @@
 
       if (bpm) {
         pct = 100;
-        text = `готов • ${bpm.toFixed(0)} BPM`;
+        text = `готов • ${bpm.toFixed(0)} BPM` + (camelot ? ` • ${camelot}` : '');
       } else if (st.status === 'done') {
         pct = 100;
-        text = bpmPromises.has(id) ? 'анализ BPM...' : 'готов';
+        text = bpmPromises.has(id) ? 'анализ BPM/тональности...' : 'готов';
       } else if (st.status === 'downloading') {
         pct = st.percent || 0;
         text = `загрузка ${pct}%`;
@@ -712,8 +857,10 @@
       const e = engines[activeKey];
       let bpmText = '';
       if (currentTrack) {
-        if (e.bpm) bpmText = ` • ${e.bpm.toFixed(0)} BPM`;
-        else if (e.bpmLoading) bpmText = ' • BPM...';
+        const info = trackAnalysis.get(String(currentTrack.video_id));
+        const camelot = info?.camelot;
+        if (e.bpm) bpmText = ` • ${e.bpm.toFixed(0)} BPM` + (camelot ? ` • ${camelot}` : '');
+        else if (e.bpmLoading) bpmText = ' • BPM/Key...';
       }
       curMeta.textContent = currentTrack ? ('Сейчас играет' + bpmText) : 'Ничего не играет';
     }
@@ -730,7 +877,9 @@
       const st = crossfadeState;
       let elapsed = st.elapsedMs;
       const bothPaused = st.cur.audio.paused && st.nxt.audio.paused;
-      if (!bothPaused) elapsed += Date.now() - st.lastUpdate;
+      if (!st.paused && !bothPaused) {
+        elapsed += Date.now() - st.lastUpdate;
+      }
       const pct = Math.min(100, Math.max(0, Math.round(elapsed * 100 / st.fadeMs)));
       prepLabel.textContent = st.label || ('Кроссфейд: ' + (currentTrack ? currentTrack.title : ''));
       prepFill.style.width = pct + '%';
@@ -754,7 +903,7 @@
         pct = Math.max(pct, 95);
       } else if (st.status === 'done') {
         if (bpmPromises.has(id) || engines[nxtEngineKey()]?.bpmLoading) {
-          text = 'Анализ BPM: ' + t.title;
+          text = 'Анализ BPM/тональности: ' + t.title;
           pct = Math.max(pct, 90);
         } else {
           text = 'Загрузка в плеер: ' + t.title;
@@ -771,6 +920,16 @@
       } else if (st.status === 'error') {
         text = 'Ошибка загрузки: ' + t.title;
         pct = 100;
+      }
+
+      const curId = currentTrack ? String(currentTrack.video_id) : '';
+      const curInfo = curId ? trackAnalysis.get(curId) : null;
+      const nxtInfo = trackAnalysis.get(id);
+      if (curInfo?.camelot && nxtInfo?.camelot) {
+        const compat = camelotCompat(curInfo.camelot, nxtInfo.camelot);
+        if (compat) {
+          text += ` • ${curInfo.camelot}→${nxtInfo.camelot} (${compat.label})`;
+        }
       }
 
       prepLabel.textContent = text;
@@ -797,8 +956,10 @@
 
     let bpmText = 'BPM: —';
     if (currentTrack) {
-      if (e.bpm) bpmText = `BPM: ${e.bpm.toFixed(1)}`;
-      else if (e.bpmLoading) bpmText = 'BPM: …';
+      const info = trackAnalysis.get(String(currentTrack.video_id));
+      const camelot = info?.camelot;
+      if (e.bpm) bpmText = `${e.bpm.toFixed(1)} BPM` + (camelot ? ` • ${camelot}` : '');
+      else if (e.bpmLoading) bpmText = 'BPM/Key…';
       else bpmText = 'BPM: —';
     }
     bpmBadge.textContent = bpmText;
@@ -877,8 +1038,8 @@
 
       const meta = document.createElement('div');
       meta.className = 'q-meta';
-      const bpm = bpmCache.get(String(t.video_id));
-      meta.textContent = 'Предыдущий' + (bpm ? ` • ${bpm.toFixed(0)} BPM` : '');
+      const info = trackAnalysis.get(String(t.video_id));
+      meta.textContent = 'Предыдущий' + (info?.bpm ? ` • ${info.bpm.toFixed(0)} BPM` : '') + (info?.camelot ? ` • ${info.camelot}` : '');
 
       main.appendChild(title);
       main.appendChild(meta);
@@ -911,8 +1072,9 @@
     curMeta.className = 'q-meta current-meta';
     let bpmText = '';
     if (currentTrack) {
-      if (activeE.bpm) bpmText = ` • ${activeE.bpm.toFixed(0)} BPM`;
-      else if (activeE.bpmLoading) bpmText = ' • BPM...';
+      const info = trackAnalysis.get(String(currentTrack.video_id));
+      if (activeE.bpm) bpmText = ` • ${activeE.bpm.toFixed(0)} BPM` + (info?.camelot ? ` • ${info.camelot}` : '');
+      else if (activeE.bpmLoading) bpmText = ' • BPM/Key...';
     }
     curMeta.textContent = currentTrack ? ('Сейчас играет' + bpmText) : 'Ничего не играет';
 
@@ -1030,7 +1192,7 @@
     updateQueueProgress();
 
     if (!ids.length) return;
-    fetch(API_BASE + '/precache', {
+    fetch(`${API_BASE}/precache`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ ids }),
@@ -1076,8 +1238,14 @@
     try {
       e.audio.pause();
       e.audio.currentTime = 0;
-      e.audio.volume = 0;
       e.audio.playbackRate = 1;
+      if (e.gain && audioCtx) {
+        const now = audioCtx.currentTime;
+        e.gain.gain.cancelScheduledValues(now);
+        e.gain.gain.setValueAtTime(0, now);
+        e.lowShelf.gain.cancelScheduledValues(now);
+        e.lowShelf.gain.setValueAtTime(0, now);
+      }
     } catch (_) {}
   }
 
@@ -1090,7 +1258,7 @@
     pendingTarget = { track, phase: 'start' };
     updatePrepProgress();
 
-    loadTrackIntoEngine(key, track, masterVolume);
+    loadTrackIntoEngine(key, track, 1);
 
     try {
       await safePlay(engines[key].audio, token);
@@ -1117,37 +1285,114 @@
     return true;
   }
 
+  function buildEqualPowerCurve(fromT, toT, up) {
+    const steps = 32;
+    const arr = new Float32Array(steps + 1);
+    for (let i = 0; i <= steps; i++) {
+      const t = fromT + (toT - fromT) * (i / steps);
+      arr[i] = up ? Math.sin(t * Math.PI / 2) : Math.cos(t * Math.PI / 2);
+    }
+    return arr;
+  }
+
+  function scheduleCrossfadeRamps(st, fromT, durSec) {
+    const ctx = ensureAudio();
+    const now = ctx.currentTime;
+    const curG = st.cur.gain.gain;
+    const nxtG = st.nxt.gain.gain;
+    const curL = st.cur.lowShelf.gain;
+    const nxtL = st.nxt.lowShelf.gain;
+
+    curG.cancelScheduledValues(now);
+    nxtG.cancelScheduledValues(now);
+    curL.cancelScheduledValues(now);
+    nxtL.cancelScheduledValues(now);
+
+    curG.setValueAtTime(Math.max(0.0001, Math.cos(fromT * Math.PI / 2)), now);
+    nxtG.setValueAtTime(Math.max(0.0001, Math.sin(fromT * Math.PI / 2)), now);
+
+    if (durSec > 0.02) {
+      curG.setValueCurveAtTime(buildEqualPowerCurve(fromT, 1, false), now, durSec);
+      nxtG.setValueCurveAtTime(buildEqualPowerCurve(fromT, 1, true), now, durSec);
+    } else {
+      curG.setValueAtTime(0, now);
+      nxtG.setValueAtTime(1, now);
+    }
+
+    if (bassSwapChk.checked) {
+      const swapT = 0.5;
+      const swapWidth = 0.12;
+      const dB = -28;
+
+      if (fromT < swapT) {
+        const tA = ((swapT - fromT) / (1 - fromT)) * durSec;
+        const tB = ((swapT + swapWidth - fromT) / (1 - fromT)) * durSec;
+        curL.setValueAtTime(0, now);
+        nxtL.setValueAtTime(dB, now);
+        if (tA > 0.01) {
+          curL.setValueAtTime(0, now + tA);
+          nxtL.setValueAtTime(dB, now + tA);
+        }
+        curL.linearRampToValueAtTime(dB, now + Math.max(0.05, tB));
+        nxtL.linearRampToValueAtTime(0, now + Math.max(0.05, tB));
+      } else if (fromT < swapT + swapWidth) {
+        const frac = (fromT - swapT) / swapWidth;
+        const rampDur = Math.max(0.05, ((swapT + swapWidth - fromT) / (1 - fromT)) * durSec);
+        curL.setValueAtTime(dB * frac, now);
+        nxtL.setValueAtTime(dB * (1 - frac), now);
+        curL.linearRampToValueAtTime(dB, now + rampDur);
+        nxtL.linearRampToValueAtTime(0, now + rampDur);
+      } else {
+        curL.setValueAtTime(dB, now);
+        nxtL.setValueAtTime(0, now);
+      }
+    } else {
+      curL.setValueAtTime(0, now);
+      nxtL.setValueAtTime(0, now);
+    }
+  }
+
+  function freezeCrossfadeAt(st, t) {
+    const ctx = ensureAudio();
+    const now = ctx.currentTime;
+    const curVal = Math.max(0.0001, Math.cos(t * Math.PI / 2));
+    const nxtVal = Math.max(0.0001, Math.sin(t * Math.PI / 2));
+
+    st.cur.gain.gain.cancelScheduledValues(now);
+    st.cur.gain.gain.setValueAtTime(curVal, now);
+    st.nxt.gain.gain.cancelScheduledValues(now);
+    st.nxt.gain.gain.setValueAtTime(nxtVal, now);
+
+    if (bassSwapChk.checked) {
+      const swapT = 0.5, w = 0.12, dB = -28;
+      let curL, nxtL;
+      if (t < swapT) { curL = 0; nxtL = dB; }
+      else if (t < swapT + w) {
+        const f = (t - swapT) / w;
+        curL = dB * f;
+        nxtL = dB * (1 - f);
+      } else { curL = dB; nxtL = 0; }
+      st.cur.lowShelf.gain.cancelScheduledValues(now);
+      st.cur.lowShelf.gain.setValueAtTime(curL, now);
+      st.nxt.lowShelf.gain.cancelScheduledValues(now);
+      st.nxt.lowShelf.gain.setValueAtTime(nxtL, now);
+    } else {
+      st.cur.lowShelf.gain.cancelScheduledValues(now);
+      st.cur.lowShelf.gain.setValueAtTime(0, now);
+      st.nxt.lowShelf.gain.cancelScheduledValues(now);
+      st.nxt.lowShelf.gain.setValueAtTime(0, now);
+    }
+  }
+
   function updateCrossfade() {
     if (!crossfadeState) return;
     const st = crossfadeState;
     const now = Date.now();
-    const bothPaused = st.cur.audio.paused && st.nxt.audio.paused;
-    if (!bothPaused) {
+    if (!st.paused && !(st.cur.audio.paused && st.nxt.audio.paused)) {
       st.elapsedMs += now - st.lastUpdate;
     }
     st.lastUpdate = now;
-
     const t = Math.min(1, st.elapsedMs / st.fadeMs);
-
-    // S-кривая: входящий появляется чуть активнее, уходящий плавно тает
-    const curGain = Math.pow(Math.cos(t * Math.PI / 2), 1.15);
-    const nxtGain = Math.pow(Math.sin(t * Math.PI / 2), 0.85);
-
-    try {
-      st.cur.audio.volume = clamp01(masterVolume * curGain);
-      st.nxt.audio.volume = clamp01(masterVolume * Math.max(0.005, nxtGain));
-
-      // Скорость уходящего трека меняется за первые 65% кроссфейда
-      const rateT = Math.min(1, t / 0.65);
-      const rate = st.curStartRate + (st.curTargetRate - st.curStartRate) * rateT;
-      if (Math.abs(st.cur.audio.playbackRate - rate) > 0.0005) {
-        st.cur.audio.playbackRate = rate;
-      }
-      if (st.nxt.audio.playbackRate !== 1) {
-        st.nxt.audio.playbackRate = 1;
-      }
-    } catch (_) {}
-
     if (t >= 1) finishCrossfade();
   }
 
@@ -1157,16 +1402,26 @@
     crossfadeState = null;
 
     const { cur, nxt } = st;
+    const ctx = audioCtx;
+    const now = ctx ? ctx.currentTime : 0;
     try {
       cancelRamp(cur);
       cancelRamp(nxt);
       cur.audio.pause();
       cur.audio.currentTime = 0;
-      cur.audio.volume = 0;
       cur.audio.playbackRate = 1;
-      nxt.audio.volume = masterVolume;
       nxt.audio.playbackRate = 1;
-      nxt.audio.defaultPlaybackRate = 1;
+      if (ctx) {
+        cur.gain.gain.cancelScheduledValues(now);
+        cur.gain.gain.setValueAtTime(0, now);
+        cur.lowShelf.gain.cancelScheduledValues(now);
+        cur.lowShelf.gain.setValueAtTime(0, now);
+
+        nxt.gain.gain.cancelScheduledValues(now);
+        nxt.gain.gain.setValueAtTime(1, now);
+        nxt.lowShelf.gain.cancelScheduledValues(now);
+        nxt.lowShelf.gain.setValueAtTime(0, now);
+      }
     } catch (_) {}
 
     isCrossfading = false;
@@ -1190,7 +1445,12 @@
     updatePrepProgress();
 
     try {
-      loadTrackIntoEngine(nxtKey, targetTrack, 0.005);
+      loadTrackIntoEngine(nxtKey, targetTrack, 0.0001);
+      if (nxt.lowShelf) {
+        const now = audioCtx ? audioCtx.currentTime : 0;
+        nxt.lowShelf.gain.cancelScheduledValues(now);
+        nxt.lowShelf.gain.setValueAtTime(bassSwapChk.checked ? -28 : 0, now);
+      }
       nxt.audio.playbackRate = 1;
 
       await waitCanPlay(nxt.audio, 180000, token);
@@ -1206,7 +1466,13 @@
       if (!curAlive) {
         cancelRamp(nxt);
         nxt.audio.playbackRate = 1;
-        nxt.audio.volume = masterVolume;
+        if (nxt.gain && audioCtx) {
+          const now = audioCtx.currentTime;
+          nxt.gain.gain.cancelScheduledValues(now);
+          nxt.gain.gain.setValueAtTime(1, now);
+          nxt.lowShelf.gain.cancelScheduledValues(now);
+          nxt.lowShelf.gain.setValueAtTime(0, now);
+        }
         await safePlay(nxt.audio, token);
 
         activeKey = nxtKey;
@@ -1225,10 +1491,9 @@
         return true;
       }
 
-      const bpmNext = nxt.bpm ? nxt.bpm : await waitBpm(nxt, 1200);
+      const bpmNext = nxt.bpm ? nxt.bpm : await waitBpm(nxt, 1500);
       throwIfCancelled(token);
 
-      // Подрезаем тишину/длинное интро у входящего трека, если он уже в кэше (seekable)
       const nxtId = String(targetTrack.video_id);
       const nxtInfo = trackAnalysis.get(nxtId);
       if (nxtInfo && nxtInfo.cueStart > 1) {
@@ -1249,6 +1514,7 @@
       const curBpm = cur.bpm;
       let curTargetRate = 1;
       let bpmLabel = '';
+      let keyLabel = '';
       if (curBpm && bpmNext) {
         const rawRate = bpmNext / curBpm;
         curTargetRate = Math.min(1 + MAX_RATE_SHIFT, Math.max(1 - MAX_RATE_SHIFT, rawRate));
@@ -1256,22 +1522,24 @@
         bpmLabel = ` (${curBpm.toFixed(0)}→${bpmNext.toFixed(0)} BPM, ${diffPct >= 0 ? '+' : ''}${diffPct.toFixed(1)}%)`;
       }
 
+      const curId = currentTrack ? String(currentTrack.video_id) : '';
+      const curInfo = curId ? trackAnalysis.get(curId) : null;
+      if (curInfo?.camelot && nxtInfo?.camelot) {
+        const compat = camelotCompat(curInfo.camelot, nxtInfo.camelot);
+        if (compat) keyLabel = ` • Key ${curInfo.camelot}→${nxtInfo.camelot} (${compat.label})`;
+      }
+
       const curStartRate = cur.audio.playbackRate || 1;
       nxt.audio.playbackRate = 1;
 
-      // Ждём ближайшую границу 4-дольного такта (downbeat) уходящего трека
-      const curId = currentTrack ? String(currentTrack.video_id) : '';
-      const curInfo = curId ? trackAnalysis.get(curId) : null;
       if (curInfo && curBpm && cur.audio.readyState >= 2) {
         const curBpmEff = curBpm * curStartRate;
         const beatDur = 60 / curBpmEff;
         const offset = curInfo.beatOffset || 0;
         const beatFloat = (cur.audio.currentTime - offset) / beatDur;
         const nextBeat = Math.ceil(beatFloat);
-        let nextDownbeat = Math.ceil(beatFloat / 4) * 4;
-        let waitBeats = nextDownbeat - beatFloat;
-        let waitMs = waitBeats * beatDur * 1000;
-        // Если до downbeat далеко — ждём хотя бы следующий бит
+        const nextDownbeat = Math.ceil(beatFloat / 4) * 4;
+        let waitMs = (nextDownbeat - beatFloat) * beatDur * 1000;
         if (waitMs > 2500) {
           waitMs = (nextBeat - beatFloat) * beatDur * 1000;
         }
@@ -1286,8 +1554,13 @@
       }
 
       if (cur.audio.ended || cur.audio.paused) {
-        nxt.audio.volume = masterVolume;
-        nxt.audio.playbackRate = 1;
+        if (nxt.gain && audioCtx) {
+          const now = audioCtx.currentTime;
+          nxt.gain.gain.cancelScheduledValues(now);
+          nxt.gain.gain.setValueAtTime(1, now);
+          nxt.lowShelf.gain.cancelScheduledValues(now);
+          nxt.lowShelf.gain.setValueAtTime(0, now);
+        }
         await safePlay(nxt.audio, token);
 
         activeKey = nxtKey;
@@ -1306,7 +1579,13 @@
         return true;
       }
 
-      nxt.audio.volume = 0.005;
+      if (nxt.gain && audioCtx) {
+        const now = audioCtx.currentTime;
+        nxt.gain.gain.cancelScheduledValues(now);
+        nxt.gain.gain.setValueAtTime(0.0001, now);
+        nxt.lowShelf.gain.cancelScheduledValues(now);
+        nxt.lowShelf.gain.setValueAtTime(bassSwapChk.checked ? -28 : 0, now);
+      }
       nxt.audio.playbackRate = 1;
       await safePlay(nxt.audio, token);
 
@@ -1321,31 +1600,64 @@
       if (opts.onStarted) opts.onStarted();
 
       const fadeSec = getFadeSec();
-      crossfadeState = {
+      const fadeMs = fadeSec * 1000;
+      const st = {
         cur,
         nxt,
         curKey,
         nxtKey,
         elapsedMs: 0,
         lastUpdate: Date.now(),
-        fadeMs: fadeSec * 1000,
+        fadeMs,
+        paused: false,
         curStartRate,
         curTargetRate,
-        label: `Кроссфейд${bpmLabel}: ${targetTrack.title}`,
+        label: `Кроссфейд${bpmLabel}${keyLabel}: ${targetTrack.title}`,
         resolve: null,
       };
 
-      const promise = new Promise(res => { crossfadeState.resolve = res; });
+      // Плавное изменение темпа уходящего трека через Web Audio timeline не меняет playbackRate,
+      // поэтому подстраиваем rate уходящего трека плавно через небольшой интервал до 65% кроссфейда.
+      if (Math.abs(curTargetRate - curStartRate) > 0.001) {
+        const rateDur = Math.max(800, fadeMs * 0.65);
+        const startRateAt = Date.now();
+        cur.rampTimer = setInterval(() => {
+          const frac = Math.min(1, (Date.now() - startRateAt) / rateDur);
+          try {
+            cur.audio.playbackRate = curStartRate + (curTargetRate - curStartRate) * frac;
+          } catch (_) {}
+          if (frac >= 1) {
+            clearInterval(cur.rampTimer);
+            cur.rampTimer = null;
+          }
+        }, 100);
+      }
+
+      crossfadeState = st;
+      const promise = new Promise(res => { st.resolve = res; });
+
+      scheduleCrossfadeRamps(st, 0, fadeSec);
+      setTimeout(() => {
+        if (crossfadeState === st) finishCrossfade();
+      }, fadeMs + 250);
 
       updateCrossfade();
-      setStatus(`Кроссфейд${bpmLabel}: ${targetTrack.title}`);
+      setStatus(st.label);
 
       await promise;
       return true;
     } catch (e) {
       if (e.message === 'CANCELLED') {
         try { cleanupNextEngine(nxtKey); } catch (_) {}
-        try { if (cur) cur.audio.volume = masterVolume; } catch (_) {}
+        try {
+          if (cur && cur.gain && audioCtx) {
+            const now = audioCtx.currentTime;
+            cur.gain.gain.cancelScheduledValues(now);
+            cur.gain.gain.setValueAtTime(1, now);
+            cur.lowShelf.gain.cancelScheduledValues(now);
+            cur.lowShelf.gain.setValueAtTime(0, now);
+          }
+        } catch (_) {}
         crossfadeState = null;
         isCrossfading = false;
         pendingTarget = null;
@@ -1355,7 +1667,15 @@
         return false;
       }
       console.error(e);
-      try { if (cur) cur.audio.volume = masterVolume; } catch (_) {}
+      try {
+        if (cur && cur.gain && audioCtx) {
+          const now = audioCtx.currentTime;
+          cur.gain.gain.cancelScheduledValues(now);
+          cur.gain.gain.setValueAtTime(1, now);
+          cur.lowShelf.gain.cancelScheduledValues(now);
+          cur.lowShelf.gain.setValueAtTime(0, now);
+        }
+      } catch (_) {}
       try { cleanupNextEngine(nxtKey); } catch (_) {}
       crossfadeState = null;
       isCrossfading = false;
@@ -1381,7 +1701,13 @@
       try {
         cancelRamp(st.nxt);
         cleanupNextEngine(st.nxt === engines.A ? 'A' : 'B');
-        st.cur.audio.volume = masterVolume;
+        if (st.cur && st.cur.gain && audioCtx) {
+          const now = audioCtx.currentTime;
+          st.cur.gain.gain.cancelScheduledValues(now);
+          st.cur.gain.gain.setValueAtTime(1, now);
+          st.cur.lowShelf.gain.cancelScheduledValues(now);
+          st.cur.lowShelf.gain.setValueAtTime(0, now);
+        }
         st.cur.audio.playbackRate = 1;
       } catch (_) {}
       if (st.resolve) st.resolve(false);
@@ -1389,7 +1715,13 @@
     const otherKey = activeKey === 'A' ? 'B' : 'A';
     cleanupNextEngine(otherKey);
     try {
-      engines[activeKey].audio.volume = masterVolume;
+      if (engines[activeKey].gain && audioCtx) {
+        const now = audioCtx.currentTime;
+        engines[activeKey].gain.gain.cancelScheduledValues(now);
+        engines[activeKey].gain.gain.setValueAtTime(1, now);
+        engines[activeKey].lowShelf.gain.cancelScheduledValues(now);
+        engines[activeKey].lowShelf.gain.setValueAtTime(0, now);
+      }
       engines[activeKey].audio.playbackRate = 1;
     } catch (_) {}
     pendingTarget = null;
@@ -1613,9 +1945,16 @@
       return;
     }
     try {
+      await ensureResumed();
       if (crossfadeState) {
-        await safePlay(crossfadeState.cur.audio);
-        await safePlay(crossfadeState.nxt.audio);
+        const st = crossfadeState;
+        await safePlay(st.cur.audio);
+        await safePlay(st.nxt.audio);
+        const t = Math.min(1, st.elapsedMs / st.fadeMs);
+        const remainSec = Math.max(0.05, (st.fadeMs - st.elapsedMs) / 1000);
+        st.paused = false;
+        st.lastUpdate = Date.now();
+        scheduleCrossfadeRamps(st, t, remainSec);
       } else {
         await safePlay(engines[activeKey].audio);
       }
@@ -1634,16 +1973,22 @@
   function pausePlayback() {
     userPaused = true;
     if (!currentTrack && !crossfadeState) return;
-    const keys = new Set([activeKey]);
     if (crossfadeState) {
-      keys.add(crossfadeState.curKey);
-      keys.add(crossfadeState.nxtKey);
-    }
-    keys.forEach(k => {
-      const a = engines[k] && engines[k].audio;
+      const st = crossfadeState;
+      const now = Date.now();
+      if (!st.paused) {
+        st.elapsedMs += now - st.lastUpdate;
+        st.lastUpdate = now;
+      }
+      st.paused = true;
+      const t = Math.min(1, st.elapsedMs / st.fadeMs);
+      freezeCrossfadeAt(st, t);
+      try { st.cur.audio.pause(); } catch (_) {}
+      try { st.nxt.audio.pause(); } catch (_) {}
+    } else {
+      const a = engines[activeKey].audio;
       if (a && !a.paused) a.pause();
-    });
-    updateCrossfade();
+    }
     updateUI();
     updateMediaSession();
   }
@@ -1655,7 +2000,7 @@
       return;
     }
     const a = engines[activeKey].audio;
-    const anyPaused = a.paused || (crossfadeState && crossfadeState.cur.audio.paused);
+    const anyPaused = a.paused || (crossfadeState && (crossfadeState.cur.audio.paused || crossfadeState.nxt.audio.paused));
     if (anyPaused) await resumePlayback();
     else pausePlayback();
   }
@@ -1732,7 +2077,7 @@
         navigator.mediaSession.metadata = new MediaMetadata({
           title: currentTrack.title,
           artist: 'Pocket Auto-DJ',
-          album: 'Rutube',
+          album: 'YouTube / SoundCloud / Rutube',
           artwork: [
             { src: (API_BASE || location.origin) + '/icon.svg', sizes: '512x512', type: 'image/svg+xml' }
           ],
@@ -1798,7 +2143,6 @@
         if (dur > 0) {
           const remain = dur - a.currentTime;
           const lead = getLeadSec();
-          // Запас +2.5 сек на выравнивание по доле/биту
           const triggerLead = lead + 2.5;
           const trackId = currentTrack.video_id;
           if (remain <= triggerLead && remain > 0.3 && a.currentTime > 0.5 && autoTriggeredForId !== trackId) {
@@ -1864,12 +2208,8 @@
 
   volumeSlider.addEventListener('input', () => {
     masterVolume = clamp01(parseFloat(volumeSlider.value) || 0);
-    if (crossfadeState) {
-      updateCrossfade();
-    } else {
-      const e = engines[activeKey];
-      if (e && e.audio) e.audio.volume = masterVolume;
-    }
+    ensureAudio();
+    if (masterGain) masterGain.gain.value = masterVolume;
   });
 
   progressBar.addEventListener('pointerdown', () => { seeking = true; });
@@ -1913,6 +2253,23 @@
     }
   });
 
+  diagBtn.addEventListener('click', async () => {
+    const q = searchInput.value.trim() || 'Дора';
+    setStatus('Диагностика источников: ' + q + ' ...');
+    try {
+      const res = await fetchWithTimeout(`${API_BASE}/debug_search?q=${encodeURIComponent(q)}`, {}, 25000);
+      const data = await res.json();
+      const parts = [];
+      for (const [name, info] of Object.entries(data.sources || {})) {
+        if (info.ok) parts.push(`${name}: OK (${info.count}, ${info.ms}ms)`);
+        else parts.push(`${name}: ERR (${info.ms}ms) ${info.error}`);
+      }
+      setStatus('Diag: ' + parts.join(' | '));
+    } catch (e) {
+      setStatus('Diag error: ' + e.message);
+    }
+  });
+
   searchBtn.addEventListener('click', async () => {
     const q = searchInput.value.trim();
     if (!q) {
@@ -1921,16 +2278,16 @@
     }
 
     searchBtn.disabled = true;
-    setStatus('Ищем на Rutube: ' + q + ' ...');
+    setStatus('Ищем: ' + q + ' ...');
     searchResults.innerHTML = '';
     searchActionButtons = [];
 
     try {
-      const res = await fetchWithTimeout(API_BASE + '/search', {
+      const res = await fetchWithTimeout(`${API_BASE}/search`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ query: q, limit: 8 }),
-      }, 25000);
+      }, 30000);
 
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
@@ -1996,7 +2353,9 @@
         searchResults.appendChild(el);
       });
 
-      setStatus('Найдено: ' + data.length + '. Нажми «▶ Сейчас» или добавь в очередь.');
+      const src = data[0]?.source || '';
+      const note = data[0]?.source_note || '';
+      setStatus('Найдено: ' + data.length + (src ? ' • ' + src : '') + (note ? ' (' + note + ')' : '') + '. Нажми «▶ Сейчас» или добавь в очередь.');
     } catch (e) {
       console.error(e);
       if (e.name === 'AbortError') {
@@ -2026,6 +2385,9 @@
       }
     } else {
       resumeAttempts = 0;
+      if (audioCtx && audioCtx.state === 'suspended') {
+        audioCtx.resume().catch(() => {});
+      }
       updateUI();
       updateProgressUI();
       updateMediaSession();
@@ -2039,6 +2401,9 @@
 
   window.addEventListener('focus', () => {
     if (!document.hidden) {
+      if (audioCtx && audioCtx.state === 'suspended') {
+        audioCtx.resume().catch(() => {});
+      }
       updateUI();
       updateProgressUI();
       updateMediaSession();
@@ -2067,7 +2432,7 @@
     polling = true;
     try {
       const res = await fetchWithTimeout(
-        API_BASE + '/progress?ids=' + encodeURIComponent([...ids].join(',')),
+        `${API_BASE}/progress?ids=` + encodeURIComponent([...ids].join(',')),
         {},
         3000
       );
