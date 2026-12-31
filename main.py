@@ -1415,92 +1415,89 @@ def run_job(job):
     try:
         set_progress(video_id, "queued", 0)
         with JOBS_LOCK:
-            job.status = "resolving"
+            job.status = "downloading"
+            job.percent = 5
+        set_progress(video_id, "downloading", 5)
 
-        mp3_direct = decode_mp3_id(video_id)
-        if mp3_direct:
-            final_mp3 = os.path.join(CACHE_DIR, f"{video_id}.mp3")
-            ref_host = "rus." + "hitmotop" + ".com"
-            req = urllib.request.Request(mp3_direct, headers={"User-Agent": UA, "Referer": f"https://{ref_host}/"})
-            with urlopen_req(req, timeout=25) as resp, open(final_mp3, "wb") as out_f:
-                shutil.copyfileobj(resp, out_f)
-            if not os.path.exists(final_mp3) or os.path.getsize(final_mp3) < 2000:
-                safe_remove(final_mp3)
-                raise RuntimeError("Скачан пустой MP3")
-            job.final_path = final_mp3
-            with JOBS_LOCK:
-                job.status = "done"
-                job.percent = 100
-                job.done = True
-                job.error = None
-                job.cond.notify_all()
-            set_progress(video_id, "done", 100)
-            print(f"[JOB] MP3 готово {video_id}: {os.path.getsize(final_mp3)} байт", flush=True)
-            return
+        vid = str(video_id)
+        sc_url = decode_sc_id(vid)
+        if sc_url:
+            target_url = sc_url
+        elif is_rt_id(vid):
+            target_url = f"https://rutube.ru{vid[3:]}/"
+        else:
+            target_url = f"https://youtube.com{vid}"
 
-        info = resolve_media_info(video_id)
-        if not info:
-            raise RuntimeError("Не удалось получить ссылку на аудио")
-        job.duration = info.get("duration") or 0
-        set_progress(video_id, "downloading", 0, duration=job.duration)
-        try:
-            run_ffmpeg(job, info, copy_audio=True)
-        except Exception as e1:
-            print(f"[JOB] first try failed {video_id}: {e1}", flush=True)
-            try:
-                # Попробуем исключить текущий URL и получить другой (возможно комбинированный)
-                info2 = resolve_media_info(video_id, exclude_urls=[info["url"]])
-                if info2:
-                    run_ffmpeg(job, info2, copy_audio=False)
-                else:
-                    raise e1
-            except Exception as e2:
-                err_msg = str(e1)
-                if str(e2) != str(e1):
-                    err_msg += f" | Retry: {e2}"
-                raise RuntimeError(err_msg)
+        out_tmpl = os.path.join(CACHE_DIR, f"{vid}.%(ext)s")
 
-        final_path = os.path.join(CACHE_DIR, f"{video_id}.m4a")
-        tmp_final = final_path + ".remux.m4a"
-        try:
-            remux_cmd = [
-                FFMPEG_BIN or "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
-                "-i", job.frag_path, "-c", "copy", "-movflags", "+faststart", tmp_final,
+        def progress_hook(d):
+            if d.get("status") == "downloading":
+                total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
+                dl = d.get("downloaded_bytes") or 0
+                if total > 0:
+                    pct = min(95, max(5, int(dl / total * 95)))
+                    job.percent = pct
+                    set_progress(vid, "downloading", pct)
+
+        opts = base_yt_opts()
+        opts.update({
+            "format": "bestaudio[ext=m4a]/bestaudio[ext=mp3]/bestaudio/best[ext=mp4]/best",
+            "outtmpl": out_tmpl,
+            "nopart": True,
+            "overwrites": True,
+            "progress_hooks": [progress_hook],
+            "ffmpeg_location": FFMPEG_BIN or "ffmpeg",
+        })
+        if is_rt_id(vid) or sc_url:
+            opts.pop("extractor_args", None)
+
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(target_url, download=True)
+            job.duration = (info or {}).get("duration") or 0
+
+        fp, _ = find_cached(vid)
+        if not fp:
+            # Если yt-dlp скачал в другой аудио/видео формат — конвертируем в m4a
+            raw_files = [
+                os.path.join(CACHE_DIR, fn)
+                for fn in os.listdir(CACHE_DIR)
+                if fn.startswith(vid + ".") and not fn.endswith(".frag.m4a")
             ]
-            r = subprocess.run(remux_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
-            if r.returncode == 0 and os.path.exists(tmp_final) and os.path.getsize(tmp_final) > 2000:
-                os.replace(tmp_final, final_path)
-            else:
-                raise RuntimeError("remux failed")
-        except Exception as e:
-            print(f"[JOB] remux failed {video_id}: {e}", flush=True)
-            safe_remove(tmp_final)
-            try:
-                shutil.copyfile(job.frag_path, final_path)
-            except Exception as e2:
-                raise RuntimeError(f"remux and copy failed: {e2}")
+            if not raw_files:
+                raise RuntimeError("yt-dlp не сохранил файл")
+            src_file = raw_files[0]
+            final_m4a = os.path.join(CACHE_DIR, f"{vid}.m4a")
+            cmd = [
+                FFMPEG_BIN or "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+                "-i", src_file, "-vn", "-c:a", "aac", "-b:a", "128k",
+                "-movflags", "+faststart", final_m4a,
+            ]
+            subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
+            if src_file != final_m4a:
+                safe_remove(src_file)
+            fp, _ = find_cached(vid)
 
-        if os.path.exists(job.frag_path):
-            threading.Timer(120, lambda p=job.frag_path: safe_remove(p)).start()
-        job.final_path = final_path
+        if not fp:
+            raise RuntimeError("Файл не найден после загрузки")
+
+        job.final_path = fp
         with JOBS_LOCK:
             job.status = "done"
             job.percent = 100
             job.done = True
             job.error = None
             job.cond.notify_all()
-        set_progress(video_id, "done", 100, duration=job.duration)
-        print(f"[JOB] готово {video_id}: {final_path} ({os.path.getsize(final_path)} байт)", flush=True)
+        set_progress(vid, "done", 100, duration=job.duration)
+        print(f"[JOB] готово {vid}: {fp}", flush=True)
     except Exception as e:
         traceback.print_exc()
+        err_str = str(e)
         with JOBS_LOCK:
             job.status = "error"
-            job.error = str(e)
+            job.error = err_str
             job.done = True
             job.cond.notify_all()
-        set_progress(video_id, "error", 0, str(e), duration=job.duration)
-        safe_remove(job.frag_path)
-
+        set_progress(video_id, "error", 0, err_str, duration=job.duration)
 
 def get_or_start_job(video_id):
     video_id = str(video_id)
