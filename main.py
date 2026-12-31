@@ -459,7 +459,7 @@ def base_yt_opts():
         "http_headers": {"User-Agent": UA},
         "extractor_args": {
             "youtube": {
-                "player_client": ["android", "web", "tv"],
+                "player_client": ["android_vr", "tv_simply", "ios"],
             }
         },
     }
@@ -1010,7 +1010,8 @@ def decode_mp3_id(video_id):
         return None
 
 def search_tracks_mp3(query, limit=8):
-    url = f"https://hitmotop.com{urllib.parse.quote(query)}"
+    q_enc = urllib.parse.quote(query)
+    url = "https://hitmotop.com" + q_enc
     req = urllib.request.Request(url, headers={"User-Agent": UA, "Referer": "https://hitmotop.com"})
     with urlopen_req(req, timeout=8) as resp:
         html = resp.read().decode("utf-8", errors="ignore")
@@ -1151,9 +1152,9 @@ def _innertube_player_raw(video_id, client_name="WEB", client_version="2.2024010
 
 def resolve_media_info_innertube(video_id, exclude_urls=None):
     clients = [
-        ("ANDROID_VR", "1.56.21", "28", "com.google.android.apps.youtube.vr.oculus/1.56.21 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"),
-        ("IOS", "19.29.1", "5", "com.google.ios.youtube/19.29.1 (iPhone16,2; U; CPU iOS 17_5_1 like Mac OS X;)"),
-        ("ANDROID", "19.29.37", "3", "com.google.android.youtube/19.29.37 (Linux; U; Android 14; Pixel 8) gzip"),
+        ("ANDROID_VR", "1.56.21", 32, "com.google.android.apps.youtube.vr.oculus/1.56.21 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"),
+        ("TVHTML5_SIMPLY_EMBEDDED_PLAYER", "2.0", 0, "Mozilla/5.0 (SMART-TV; Linux; Tizen 5.0) AppleWebKit/537.36 (KHTML, like Gecko) SamsungBrowser/2.2 Chrome/63.0.3239.84 TV Safari/537.36"),
+        ("IOS", "19.29.1", 0, "com.google.ios.youtube/19.29.1 (iPhone16,2; U; CPU iOS 17_5_1 like Mac OS X;)"),
     ]
     url = f"https://youtube.com{INNERTUBE_KEY}&prettyPrint=false"
     last_err = ""
