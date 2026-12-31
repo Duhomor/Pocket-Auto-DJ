@@ -1010,9 +1010,10 @@ def decode_mp3_id(video_id):
         return None
 
 def search_tracks_mp3(query, limit=8):
-    q_enc = urllib.parse.quote(query)
-    url = "https://hitmotop.com" + q_enc
-    req = urllib.request.Request(url, headers={"User-Agent": UA, "Referer": "https://hitmotop.com"})
+    host = "rus." + "hitmotop" + ".com"
+    qs = urllib.parse.urlencode({"q": query})
+    url = f"https://{host}/search?{qs}"
+    req = urllib.request.Request(url, headers={"User-Agent": UA, "Referer": f"https://{host}/"})
     with urlopen_req(req, timeout=8) as resp:
         html = resp.read().decode("utf-8", errors="ignore")
     out = []
@@ -1337,9 +1338,12 @@ def run_ffmpeg(job, info, copy_audio=True):
     headers.setdefault("User-Agent", UA)
     duration = info.get("duration") or 0
 
+    acodec = (info.get("acodec") or "").lower()
+    ext = (info.get("ext") or "").lower()
+    can_copy = copy_audio and (ext == "m4a" or "mp4a" in acodec or "aac" in acodec) and "opus" not in acodec
+    audio_args = ["-c:a", "copy"] if can_copy else ["-c:a", "aac", "-b:a", "128k", "-ac", "2", "-ar", "44100"]
+
     safe_remove(job.frag_path)
-    raw_tmp = job.frag_path + ".raw"
-    safe_remove(raw_tmp)
 
     with JOBS_LOCK:
         job.status = "downloading"
@@ -1348,7 +1352,34 @@ def run_ffmpeg(job, info, copy_audio=True):
     with job.cond:
         job.cond.notify_all()
 
-    # 1. Скачиваем аудиопоток средствами Python (использует certifi и PROXY_URL)
+    proto = (info.get("protocol") or "").lower()
+    hls_host = "manifest." + "googlevideo" + ".com"
+    is_hls = ("m3u8" in proto) or (".m3u8" in url.lower()) or (hls_host in url.lower())
+
+    # Вариант А: Если это HLS/m3u8 (Rutube или HLS-манифест YouTube) — ffmpeg сам собирает сегменты
+    if is_hls:
+        cmd = [
+            FFMPEG_BIN or "ffmpeg",
+            "-hide_banner", "-loglevel", "error",
+            *build_ffmpeg_input_args(info),
+            "-i", url, "-vn", "-sn", "-dn", *audio_args,
+            "-movflags", "+faststart",
+            "-f", "mp4", "-y", job.frag_path,
+        ]
+        r = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=60)
+        if r.returncode != 0 or not os.path.exists(job.frag_path) or os.path.getsize(job.frag_path) < 2000:
+            err_msg = (r.stderr or "").strip()[:200] or f"ffmpeg hls rc={r.returncode}"
+            raise RuntimeError(err_msg)
+        job.percent = 98
+        set_progress(job.video_id, "downloading", 98, duration=duration)
+        with job.cond:
+            job.cond.notify_all()
+        return
+
+    # Вариант Б: Обычный аудиопоток — скачиваем через Python (certifi + PROXY_URL), а ffmpeg пакует локально
+    raw_tmp = job.frag_path + ".raw"
+    safe_remove(raw_tmp)
+
     try:
         req = urllib.request.Request(url, headers=headers)
         with urlopen_req(req, timeout=25) as resp:
@@ -1376,12 +1407,6 @@ def run_ffmpeg(job, info, copy_audio=True):
         safe_remove(raw_tmp)
         raise RuntimeError("Скачан пустой файл")
 
-    # 2. Локально упаковываем через ffmpeg в совместимый m4a (без сети и SSL)
-    acodec = (info.get("acodec") or "").lower()
-    ext = (info.get("ext") or "").lower()
-    can_copy = copy_audio and (ext == "m4a" or "mp4a" in acodec or "aac" in acodec) and "opus" not in acodec
-    audio_args = ["-c:a", "copy"] if can_copy else ["-c:a", "aac", "-b:a", "128k", "-ac", "2", "-ar", "44100"]
-
     cmd = [
         FFMPEG_BIN or "ffmpeg",
         "-hide_banner", "-loglevel", "error",
@@ -1401,8 +1426,6 @@ def run_ffmpeg(job, info, copy_audio=True):
     with job.cond:
         job.cond.notify_all()
 
-
-
 def run_job(job):
     video_id = job.video_id
     try:
@@ -1413,7 +1436,8 @@ def run_job(job):
         mp3_direct = decode_mp3_id(video_id)
         if mp3_direct:
             final_mp3 = os.path.join(CACHE_DIR, f"{video_id}.mp3")
-            req = urllib.request.Request(mp3_direct, headers={"User-Agent": UA, "Referer": "https://hitmotop.com"})
+            ref_host = "rus." + "hitmotop" + ".com"
+            req = urllib.request.Request(mp3_direct, headers={"User-Agent": UA, "Referer": f"https://{ref_host}/"})
             with urlopen_req(req, timeout=25) as resp, open(final_mp3, "wb") as out_f:
                 shutil.copyfileobj(resp, out_f)
             if not os.path.exists(final_mp3) or os.path.getsize(final_mp3) < 2000:
