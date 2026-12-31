@@ -2280,10 +2280,7 @@
         navigator.mediaSession.metadata = new MediaMetadata({
           title: currentTrack.title,
           artist: 'Pocket Auto-DJ',
-          album: 'YouTube / SoundCloud / Rutube',
-          artwork: [
-            { src: (API_BASE || location.origin) + '/icon.svg', sizes: '512x512', type: 'image/svg+xml' }
-          ],
+          album: 'Pocket Auto-DJ Set',
         });
       } else {
         navigator.mediaSession.metadata = null;
@@ -2291,6 +2288,16 @@
       updatePositionState();
     } catch (_) {}
   }
+
+  document.addEventListener('visibilitychange', () => {
+    if (!userPaused && currentTrack) {
+      ensureResumed().catch(() => {});
+      const a = engines[activeKey].audio;
+      if (a && a.paused && !a.ended) {
+        a.play().catch(() => {});
+      }
+    }
+  });
 
   function setupMediaSession() {
     if (!('mediaSession' in navigator)) return;

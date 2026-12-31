@@ -1413,6 +1413,7 @@ def run_ffmpeg(job, info, copy_audio=True):
 def run_job(job):
     video_id = job.video_id
     try:
+        detect_local_proxy()
         set_progress(video_id, "queued", 0)
         with JOBS_LOCK:
             job.status = "downloading"
