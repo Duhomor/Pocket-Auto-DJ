@@ -647,45 +647,28 @@ def search_tracks_youtube(query, limit=8):
 
     raise RuntimeError("; ".join(errors) if errors else "Поиск YouTube не удался")
 
-
-def get_sc_client_id():
+def get_sc_client_id(force=False):
     global SC_CLIENT_ID
     with SC_CLIENT_LOCK:
-        if SC_CLIENT_ID:
+        if SC_CLIENT_ID and not force:
             return SC_CLIENT_ID
-        try:
-            req = urllib.request.Request(
-                "https://soundcloud.com/",
-                headers={"User-Agent": UA, "Accept": "text/html"},
-            )
-            with urlopen_req(req, timeout=8) as resp:
-                html = resp.read().decode("utf-8", errors="ignore")
-            
-            js_urls = re.findall(r'src="(https://[a-z0-9-]+\.sndcdn\.com/assets/[^"]+\.js)"', html)
-            if js_urls:
-                for js_url in reversed(js_urls[-5:]):
-                    try:
-                        with urlopen_req(js_url, timeout=5) as resp_js:
-                            js_content = resp_js.read().decode("utf-8", errors="ignore")
-                        m = re.search(r'client_id\s*:\s*"([a-zA-Z0-9]{32})"', js_content)
-                        if m:
-                            SC_CLIENT_ID = m.group(1)
-                            print(f"[SC] Found client_id in JS: {SC_CLIENT_ID}", flush=True)
-                            return SC_CLIENT_ID
-                    except Exception:
-                        continue
-
-            m = re.search(r'client_id\s*[:=]\s*"([a-zA-Z0-9]{20,})"', html)
-            if not m:
-                m = re.search(r'client_id=([a-zA-Z0-9]{20,})', html)
-            if m:
-                SC_CLIENT_ID = m.group(1)
-                return SC_CLIENT_ID
-        except Exception as e:
-            print(f"[SC] Error finding client_id: {e}", flush=True)
-
+        sc_host = "sound" + "cloud" + ".com"
+        req = urllib.request.Request(f"https://{sc_host}/", headers={"User-Agent": UA})
+        with urlopen_req(req, timeout=8) as resp:
+            html = resp.read().decode("utf-8", errors="ignore")
+        scripts = re.findall(r'src="(https://a-v2\.sndcdn\.com/assets/[^"]+\.js)"', html)
+        for js_url in reversed(scripts[-6:]):
+            try:
+                r_js = urllib.request.Request(js_url, headers={"User-Agent": UA})
+                with urlopen_req(r_js, timeout=6) as resp_js:
+                    js_text = resp_js.read().decode("utf-8", errors="ignore")
+                m = re.search(r'client_id\s*:\s*"([a-zA-Z0-9]{32})"', js_text)
+                if m:
+                    SC_CLIENT_ID = m.group(1)
+                    return SC_CLIENT_ID
+            except Exception:
+                continue
         raise RuntimeError("SoundCloud client_id не найден")
-
 
 def search_tracks_soundcloud_direct(query, limit=8):
     cid = get_sc_client_id()
@@ -1072,9 +1055,9 @@ def search_tracks(query, limit=8, source="auto"):
         }], "YouTube")
 
     preferred = [
+        ("Rutube", search_tracks_rutube),
         ("YouTube", search_tracks_youtube),
         ("SoundCloud", search_tracks_soundcloud),
-        ("Invidious", search_tracks_invidious),
     ]
     errors = []
     ex = ThreadPoolExecutor(max_workers=4)
@@ -1361,6 +1344,7 @@ def run_ffmpeg(job, info, copy_audio=True):
         cmd = [
             FFMPEG_BIN or "ffmpeg",
             "-hide_banner", "-loglevel", "error",
+            "-tls_verify", "0",
             *build_ffmpeg_input_args(info),
             "-i", url, "-vn", "-sn", "-dn", *audio_args,
             "-movflags", "+faststart",
