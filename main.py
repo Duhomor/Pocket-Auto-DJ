@@ -1096,52 +1096,83 @@ def _innertube_player_raw(video_id, client_name="WEB", client_version="2.2024010
 
 def resolve_media_info_innertube(video_id, exclude_urls=None):
     clients = [
-        ("WEB", "2.20240101.00.00", 0, UA),
-        ("ANDROID", "19.09.37", 30, "com.google.android.youtube/19.09.37 (Linux; U; Android 11) (gzip)"),
-        ("IOS", "19.09.3", 0, "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"),
+        ("ANDROID_VR", "1.56.21", "28", "com.google.android.apps.youtube.vr.oculus/1.56.21 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"),
+        ("IOS", "19.29.1", "5", "com.google.ios.youtube/19.29.1 (iPhone16,2; U; CPU iOS 17_5_1 like Mac OS X;)"),
+        ("ANDROID", "19.29.37", "3", "com.google.android.youtube/19.29.37 (Linux; U; Android 14; Pixel 8) gzip"),
     ]
-    for client_name, client_version, sdk_ver, client_ua in clients:
+    url = f"https://youtube.com{INNERTUBE_KEY}&prettyPrint=false"
+    last_err = ""
+    for client_name, client_version, client_id_num, client_ua in clients:
         try:
-            obj = _innertube_player_raw(video_id, client_name, client_version, sdk_ver)
-            streaming_data = obj.get("streamingData") or {}
-            adaptive_formats = streaming_data.get("adaptiveFormats") or streaming_data.get("formats") or []
+            body_dict = {
+                "context": {
+                    "client": {
+                        "clientName": client_name,
+                        "clientVersion": client_version,
+                        "hl": "ru",
+                        "gl": "RU",
+                    }
+                },
+                "videoId": str(video_id),
+            }
+            if "ANDROID" in client_name:
+                body_dict["context"]["client"]["androidSdkVersion"] = 30
+            req = urllib.request.Request(
+                url,
+                data=json.dumps(body_dict).encode("utf-8"),
+                method="POST",
+                headers={
+                    "User-Agent": client_ua,
+                    "Content-Type": "application/json",
+                    "X-YouTube-Client-Name": client_id_num,
+                    "X-YouTube-Client-Version": client_version,
+                },
+            )
+            with urlopen_req(req, timeout=8) as resp:
+                obj = json.loads(resp.read().decode("utf-8", errors="ignore"))
+
+            playability = (obj.get("playabilityStatus") or {}).get("status")
+            if playability and playability != "OK":
+                last_err = f"{client_name}: {playability}"
+                continue
+
+            sd = obj.get("streamingData") or {}
+            adaptive_formats = (sd.get("adaptiveFormats") or []) + (sd.get("formats") or [])
             candidates = []
             for f in adaptive_formats:
-                url = f.get("url")
-                if not url or url in (exclude_urls or []):
+                f_url = f.get("url")
+                if not f_url or f_url in (exclude_urls or []):
                     continue
                 mime = (f.get("mimeType") or "").lower()
-                if "audio/" not in mime:
+                if "audio/" not in mime and "mp4" not in mime:
                     continue
+                is_audio = "audio/" in mime
                 ext = "m4a" if "mp4" in mime else ("webm" if "webm" in mime else "m4a")
                 candidates.append({
-                    "url": url,
+                    "url": f_url,
                     "protocol": "https",
                     "acodec": "aac" if "mp4" in mime else "opus",
-                    "vcodec": "none",
+                    "vcodec": "none" if is_audio else "avc1",
                     "ext": ext,
                     "height": 9999,
                     "filesize": int(f.get("contentLength") or f.get("bitrate") or 0),
                     "tbr": int(f.get("bitrate") or 0),
-                    "is_audio_only": True,
+                    "is_audio_only": is_audio,
                     "http_headers": {"User-Agent": client_ua},
                 })
             if candidates:
-                def sort_key(c):
-                    ext_rank = 0 if c["ext"] in ("m4a", "mp3") else (1 if "mp4" in c["ext"] else 2)
-                    fs = c["filesize"] if c["filesize"] else 10 ** 12
-                    return (ext_rank, fs, c["tbr"])
-                candidates.sort(key=sort_key)
+                candidates.sort(key=lambda c: (0 if c["is_audio_only"] else 1, 0 if c["ext"] == "m4a" else 1, c["tbr"]))
                 chosen = candidates[0]
-                microformat = obj.get("microformat") or {}
-                player_microformat = microformat.get("playerMicroformatRenderer") or {}
-                dur_text = player_microformat.get("lengthSeconds")
-                duration = int(dur_text) if dur_text else 0
-                chosen["duration"] = duration
+                vd = obj.get("videoDetails") or {}
+                chosen["duration"] = int(vd.get("lengthSeconds") or 0)
                 return chosen
+            last_err = f"{client_name}: нет прямых url"
         except Exception as e:
-            pass
+            last_err = f"{client_name}: {str(e)[:100]}"
+    if last_err:
+        print(f"[INNERTUBE_PLAYER] {last_err}", flush=True)
     return None
+
 
 
 def resolve_media_info(video_id, exclude_urls=None):
