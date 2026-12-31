@@ -283,23 +283,56 @@ class SocksBridge:
                 pass
 
 
+PROXY_LAST_CHECK = 0.0
+SOCKS_BRIDGE_INSTANCE = None
+
+
 def apply_proxy_env(proxy_url):
+    keys = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy")
     if not proxy_url:
+        for k in keys:
+            os.environ.pop(k, None)
         return
-    for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+    for k in keys:
         os.environ[k] = proxy_url
 
 
+def _is_port_open(port, timeout=0.15):
+    if not port:
+        return False
+    try:
+        with socket.create_connection(("127.0.0.1", int(port)), timeout=timeout):
+            return True
+    except Exception:
+        return False
+
+
 def detect_local_proxy(force=False):
-    global PROXY_URL, PROXY_SOCKS, PROXY_HTTP_LOCAL
+    global PROXY_URL, PROXY_SOCKS, PROXY_HTTP_LOCAL, PROXY_LAST_CHECK, SOCKS_BRIDGE_INSTANCE
     with PROXY_LOCK:
+        now = time.time()
+        # Если прокси уже найден — проверяем, открыт ли ещё порт VPN
         if PROXY_URL and not force:
-            return PROXY_URL
+            check_port = PROXY_SOCKS or PROXY_HTTP_LOCAL
+            if now - PROXY_LAST_CHECK < 2.0 or _is_port_open(check_port):
+                PROXY_LAST_CHECK = now
+                return PROXY_URL
+            print(f"[PROXY] VPN порт {check_port} закрыт, сбрасываем прокси", flush=True)
+            PROXY_URL = None
+            PROXY_SOCKS = None
+            PROXY_HTTP_LOCAL = None
+            apply_proxy_env(None)
+
+        # Если недавно проверяли и VPN не было — не тормозим каждый запрос чаще чем раз в 2 сек
+        if not force and not PROXY_URL and (now - PROXY_LAST_CHECK < 2.0):
+            return None
+        PROXY_LAST_CHECK = now
 
         for port in PROXY_PORTS:
             if _probe_http_connect(port):
                 PROXY_URL = f"http://127.0.0.1:{port}"
                 PROXY_HTTP_LOCAL = port
+                PROXY_SOCKS = None
                 apply_proxy_env(PROXY_URL)
                 print(f"[PROXY] HTTP-прокси найден: {PROXY_URL}", flush=True)
                 return PROXY_URL
@@ -307,10 +340,18 @@ def detect_local_proxy(force=False):
         for port in PROXY_PORTS:
             if _probe_socks5(port):
                 PROXY_SOCKS = port
+                if SOCKS_BRIDGE_INSTANCE and SOCKS_BRIDGE_INSTANCE.socks_port == port and _is_port_open(SOCKS_BRIDGE_INSTANCE.listen_port):
+                    PROXY_HTTP_LOCAL = SOCKS_BRIDGE_INSTANCE.listen_port
+                    PROXY_URL = f"http://127.0.0.1:{PROXY_HTTP_LOCAL}"
+                    apply_proxy_env(PROXY_URL)
+                    return PROXY_URL
                 for bridge_port in (18080, 18081, 18082):
                     try:
+                        if SOCKS_BRIDGE_INSTANCE:
+                            SOCKS_BRIDGE_INSTANCE.stop_event.set()
                         bridge = SocksBridge(port, listen_port=bridge_port)
                         bridge.start()
+                        SOCKS_BRIDGE_INSTANCE = bridge
                         PROXY_HTTP_LOCAL = bridge_port
                         PROXY_URL = f"http://127.0.0.1:{bridge_port}"
                         apply_proxy_env(PROXY_URL)
@@ -319,6 +360,10 @@ def detect_local_proxy(force=False):
                     except Exception:
                         continue
 
+        PROXY_URL = None
+        PROXY_SOCKS = None
+        PROXY_HTTP_LOCAL = None
+        apply_proxy_env(None)
         return None
 
 
