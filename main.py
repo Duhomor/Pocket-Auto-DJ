@@ -815,7 +815,9 @@ def search_tracks_invidious(query, limit=8):
 
 def diag_network():
     detect_local_proxy()
+    last_err = next((j.error for j in reversed(list(JOBS.values())) if j.error), None)
     res = {
+        "last_job_error": last_err,
         "proxy_url": PROXY_URL,
         "socks_port": PROXY_SOCKS,
         "http_proxy_port": PROXY_HTTP_LOCAL,
@@ -993,12 +995,57 @@ def tag_tracks(tracks, source, note=""):
             t["source_note"] = note
     return tracks
 
+def encode_mp3_id(url):
+    return "mp3_" + base64.urlsafe_b64encode(url.encode("utf-8")).decode("ascii").rstrip("=")
+
+def decode_mp3_id(video_id):
+    vid = str(video_id)
+    if not vid.startswith("mp3_"):
+        return None
+    raw = vid[4:]
+    pad = "=" * ((4 - len(raw) % 4) % 4)
+    try:
+        return base64.urlsafe_b64decode(raw + pad).decode("utf-8")
+    except Exception:
+        return None
+
+def search_tracks_mp3(query, limit=8):
+    url = f"https://hitmotop.com{urllib.parse.quote(query)}"
+    req = urllib.request.Request(url, headers={"User-Agent": UA, "Referer": "https://hitmotop.com"})
+    with urlopen_req(req, timeout=8) as resp:
+        html = resp.read().decode("utf-8", errors="ignore")
+    out = []
+    for block in re.findall(r'<li[^>]+class="[^"]*tracks__item[^"]*"[^>]*>(.*?)</li>', html, re.S):
+        m_meta = re.search(r"data-musmeta='([^']+)'", block)
+        mp3_url, title = None, None
+        if m_meta:
+            try:
+                meta = json.loads(m_meta.group(1))
+                mp3_url = meta.get("url")
+                a, t = (meta.get("artist") or "").strip(), (meta.get("title") or "").strip()
+                title = f"{a} — {t}" if a and t else (t or a)
+            except Exception:
+                pass
+        if not mp3_url:
+            mh = re.search(r'href="(https?://[^"]+\.mp3)"', block)
+            if mh:
+                mp3_url = mh.group(1)
+        if not mp3_url:
+            continue
+        out.append({"video_id": encode_mp3_id(mp3_url), "title": title or "Track", "duration": None})
+        if len(out) >= limit:
+            break
+    if not out:
+        raise RuntimeError("MP3: пустой результат")
+    return out
 
 def search_tracks(query, limit=8, source="auto"):
     limit = max(1, min(20, int(limit)))
     source = (source or "auto").strip().lower()
     detect_local_proxy()
 
+    if source == "mp3":
+        return tag_tracks(search_tracks_mp3(query, limit), "MP3")
     if source == "youtube":
         return tag_tracks(search_tracks_youtube(query, limit), "YouTube")
     if source == "soundcloud":
@@ -1361,6 +1408,27 @@ def run_job(job):
         set_progress(video_id, "queued", 0)
         with JOBS_LOCK:
             job.status = "resolving"
+
+        mp3_direct = decode_mp3_id(video_id)
+        if mp3_direct:
+            final_mp3 = os.path.join(CACHE_DIR, f"{video_id}.mp3")
+            req = urllib.request.Request(mp3_direct, headers={"User-Agent": UA, "Referer": "https://hitmotop.com"})
+            with urlopen_req(req, timeout=25) as resp, open(final_mp3, "wb") as out_f:
+                shutil.copyfileobj(resp, out_f)
+            if not os.path.exists(final_mp3) or os.path.getsize(final_mp3) < 2000:
+                safe_remove(final_mp3)
+                raise RuntimeError("Скачан пустой MP3")
+            job.final_path = final_mp3
+            with JOBS_LOCK:
+                job.status = "done"
+                job.percent = 100
+                job.done = True
+                job.error = None
+                job.cond.notify_all()
+            set_progress(video_id, "done", 100)
+            print(f"[JOB] MP3 готово {video_id}: {os.path.getsize(final_mp3)} байт", flush=True)
+            return
+
         info = resolve_media_info(video_id)
         if not info:
             raise RuntimeError("Не удалось получить ссылку на аудио")
