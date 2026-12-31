@@ -1421,12 +1421,15 @@ def run_job(job):
 
         vid = str(video_id)
         sc_url = decode_sc_id(vid)
+        rt_host = "rutube" + ".ru"
+        yt_host = "www.youtube" + ".com"
+
         if sc_url:
             target_url = sc_url
         elif is_rt_id(vid):
-            target_url = f"https://rutube.ru{vid[3:]}/"
+            target_url = f"https://{rt_host}/video/{vid[3:]}/"
         else:
-            target_url = f"https://youtube.com{vid}"
+            target_url = f"https://{yt_host}/watch?v={vid}"
 
         out_tmpl = os.path.join(CACHE_DIR, f"{vid}.%(ext)s")
 
@@ -1445,6 +1448,7 @@ def run_job(job):
             "outtmpl": out_tmpl,
             "nopart": True,
             "overwrites": True,
+            "hls_prefer_native": True,
             "progress_hooks": [progress_hook],
             "ffmpeg_location": FFMPEG_BIN or "ffmpeg",
         })
@@ -1457,7 +1461,6 @@ def run_job(job):
 
         fp, _ = find_cached(vid)
         if not fp:
-            # Если yt-dlp скачал в другой аудио/видео формат — конвертируем в m4a
             raw_files = [
                 os.path.join(CACHE_DIR, fn)
                 for fn in os.listdir(CACHE_DIR)
