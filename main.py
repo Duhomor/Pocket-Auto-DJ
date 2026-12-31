@@ -994,9 +994,17 @@ def tag_tracks(tracks, source, note=""):
     return tracks
 
 
-def search_tracks(query, limit=8):
+def search_tracks(query, limit=8, source="auto"):
     limit = max(1, min(20, int(limit)))
+    source = (source or "auto").strip().lower()
     detect_local_proxy()
+
+    if source == "youtube":
+        return tag_tracks(search_tracks_youtube(query, limit), "YouTube")
+    if source == "soundcloud":
+        return tag_tracks(search_tracks_soundcloud(query, limit), "SoundCloud")
+    if source == "rutube":
+        return tag_tracks(search_tracks_rutube(query, limit), "Rutube")
 
     vid = extract_youtube_id(query)
     if vid:
@@ -1277,61 +1285,74 @@ def build_ffmpeg_input_args(info):
 
 def run_ffmpeg(job, info, copy_audio=True):
     url = info["url"]
-    acodec = (info.get("acodec") or "").lower()
-    ext = (info.get("ext") or "").lower()
-    can_copy = copy_audio and (ext == "m4a" or "mp4a" in acodec or "aac" in acodec) and "opus" not in acodec
-    audio_args = ["-c:a", "copy"] if can_copy else ["-c:a", "aac", "-b:a", "128k", "-ac", "2", "-ar", "44100"]
-    safe_remove(job.frag_path)
-    cmd = [
-        FFMPEG_BIN or "ffmpeg",
-        "-hide_banner", "-loglevel", "error", "-nostats", "-progress", "pipe:2",
-        *build_ffmpeg_input_args(info),
-        "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "2",
-        "-rw_timeout", "20000000",
-        "-i", url, "-vn", "-sn", "-dn", *audio_args,
-        "-movflags", "frag_keyframe+empty_moov+default_base_moof",
-        "-frag_duration", "500000", "-flush_packets", "1",
-        "-f", "mp4", "-y", job.frag_path,
-    ]
-    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, bufsize=1)
-    job.process = proc
-    err_lines = []
+    headers = dict(info.get("http_headers") or {})
+    headers.setdefault("User-Agent", UA)
     duration = info.get("duration") or 0
+
+    safe_remove(job.frag_path)
+    raw_tmp = job.frag_path + ".raw"
+    safe_remove(raw_tmp)
+
     with JOBS_LOCK:
         job.status = "downloading"
         job.percent = 0
     set_progress(job.video_id, "downloading", 0, duration=duration)
     with job.cond:
         job.cond.notify_all()
+
+    # 1. Скачиваем аудиопоток средствами Python (использует certifi и PROXY_URL)
     try:
-        for line in proc.stderr:
-            line = line.strip()
-            if not line:
-                continue
-            if "=" in line:
-                k, v = line.split("=", 1)
-                if k in ("out_time_us", "out_time_ms"):
-                    try:
-                        sec = int(v) / 1_000_000.0
-                        if duration > 0:
-                            pct = min(98, max(0, int(sec / duration * 100)))
-                            if pct > job.percent:
-                                job.percent = pct
-                                set_progress(job.video_id, "downloading", pct, duration=duration)
-                                with job.cond:
-                                    job.cond.notify_all()
-                    except ValueError:
-                        pass
-            else:
-                err_lines.append(line)
-                if len(err_lines) > 30:
-                    err_lines.pop(0)
-    finally:
-        rc = proc.wait()
-        job.process = None
-    if rc != 0 or not os.path.exists(job.frag_path) or os.path.getsize(job.frag_path) < 2000:
-        msg = " | ".join(err_lines[-5:]) if err_lines else f"ffmpeg rc={rc}"
-        raise RuntimeError(msg)
+        req = urllib.request.Request(url, headers=headers)
+        with urlopen_req(req, timeout=25) as resp:
+            total_len = int(resp.headers.get("Content-Length") or 0)
+            downloaded = 0
+            with open(raw_tmp, "wb") as out_f:
+                while True:
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    out_f.write(chunk)
+                    downloaded += len(chunk)
+                    if total_len > 0:
+                        pct = min(90, int(downloaded / total_len * 90))
+                        if pct > job.percent:
+                            job.percent = pct
+                            set_progress(job.video_id, "downloading", pct, duration=duration)
+                            with job.cond:
+                                job.cond.notify_all()
+    except Exception as e:
+        safe_remove(raw_tmp)
+        raise RuntimeError(f"HTTP download err: {str(e)[:180]}")
+
+    if not os.path.exists(raw_tmp) or os.path.getsize(raw_tmp) < 2000:
+        safe_remove(raw_tmp)
+        raise RuntimeError("Скачан пустой файл")
+
+    # 2. Локально упаковываем через ffmpeg в совместимый m4a (без сети и SSL)
+    acodec = (info.get("acodec") or "").lower()
+    ext = (info.get("ext") or "").lower()
+    can_copy = copy_audio and (ext == "m4a" or "mp4a" in acodec or "aac" in acodec) and "opus" not in acodec
+    audio_args = ["-c:a", "copy"] if can_copy else ["-c:a", "aac", "-b:a", "128k", "-ac", "2", "-ar", "44100"]
+
+    cmd = [
+        FFMPEG_BIN or "ffmpeg",
+        "-hide_banner", "-loglevel", "error",
+        "-i", raw_tmp, "-vn", "-sn", "-dn", *audio_args,
+        "-movflags", "+faststart",
+        "-f", "mp4", "-y", job.frag_path,
+    ]
+    r = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=60)
+    safe_remove(raw_tmp)
+
+    if r.returncode != 0 or not os.path.exists(job.frag_path) or os.path.getsize(job.frag_path) < 2000:
+        err_msg = (r.stderr or "").strip()[:200] or f"ffmpeg rc={r.returncode}"
+        raise RuntimeError(err_msg)
+
+    job.percent = 98
+    set_progress(job.video_id, "downloading", 98, duration=duration)
+    with job.cond:
+        job.cond.notify_all()
+
 
 
 def run_job(job):
@@ -1805,8 +1826,9 @@ class Handler(BaseHTTPRequestHandler):
                 payload = json.loads(body.decode("utf-8"))
                 query = payload.get("query", "").strip()
                 limit = int(payload.get("limit", 8))
-                print(f"[SEARCH] query={query!r}", flush=True)
-                tracks = search_tracks(query, limit)
+                source = payload.get("source", "auto")
+                print(f"[SEARCH] query={query!r} source={source!r}", flush=True)
+                tracks = search_tracks(query, limit, source=source)
                 print(f"[SEARCH] найдено: {len(tracks)} (source={tracks[0].get('source') if tracks else '?'})", flush=True)
                 self.send_json(200, tracks)
             except Exception as e:
