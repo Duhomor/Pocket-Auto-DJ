@@ -131,9 +131,33 @@ jobs:
 
           ln -sfn "$CMDLINE_DIR" "$SDK_ROOT/tools"
 
-      - name: Build APK with Buildozer
+      - name: Build and Sign APK with Buildozer
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASS: ${{ secrets.KEYSTORE_PASS }}
         run: |
+          set -e
           yes | buildozer android debug
+
+          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$KEYSTORE_PASS" ]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > release.keystore
+            BUILD_TOOLS=$(ls -d "$HOME/.buildozer/android/platform/android-sdk/build-tools/"* | sort -V | tail -n 1)
+            RAW_APK=$(ls bin/*-debug.apk | head -n 1)
+            ALIGNED_APK="bin/aligned.apk"
+            FINAL_APK="bin/PocketAutoDJ-signed.apk"
+
+            "$BUILD_TOOLS/zipalign" -f -p 4 "$RAW_APK" "$ALIGNED_APK"
+            "$BUILD_TOOLS/apksigner" sign \
+              --ks release.keystore \
+              --ks-key-alias pocketdj \
+              --ks-pass "pass:$KEYSTORE_PASS" \
+              --key-pass "pass:$KEYSTORE_PASS" \
+              --out "$FINAL_APK" \
+              "$ALIGNED_APK"
+
+            rm -f "$RAW_APK" "$ALIGNED_APK" release.keystore
+          fi
+
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
